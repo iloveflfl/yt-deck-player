@@ -1774,6 +1774,9 @@ function applyStaticTheme(theme) {
   })();
   root.style.setProperty('--theme-mascot', theme.mascot ? 'url("' + theme.mascot + '")' : 'none');
   document.body.classList.toggle('has-mascot', !!theme.mascot);
+  // A new theme means new animations, which begin at rate 1, so the track's
+  // tempo has to be put back onto them once they exist.
+  requestAnimationFrame(applyMascotTempo);
   // Custom theme background image layer (full image or repeating pattern)
   const custom = theme.custom;
   const bgImage = custom?.bgImage && custom?.bgMode !== 'none' ? custom.bgImage : '';
@@ -2210,10 +2213,22 @@ function trackBeatSeconds(item) {
   const rate = clampSpeed(state.playback.playbackRate || 1) || 1;
   return (60 / bpm) / rate;
 }
+// The stylesheet's durations are written against this beat and never change.
+// Changing a running animation's duration restarts it; changing its playback
+// rate does not, so the tempo is carried here instead.
+const MASCOT_NOMINAL_BEAT = 0.55;
 function applyMascotTempo() {
   try {
-    const beat = trackBeatSeconds(currentItem);
-    document.documentElement.style.setProperty('--mascot-beat', beat.toFixed(3) + 's');
+    const el = document.querySelector('.theme-mascot');
+    if (!el || typeof el.getAnimations !== 'function') return;
+    const rate = MASCOT_NOMINAL_BEAT / trackBeatSeconds(currentItem);
+    if (!isFinite(rate) || rate <= 0) return;
+    for (const anim of el.getAnimations()) {
+      // updatePlaybackRate keeps the character where it is and changes how fast
+      // it carries on from there; assigning playbackRate would jump it.
+      if (typeof anim.updatePlaybackRate === 'function') anim.updatePlaybackRate(rate);
+      else anim.playbackRate = rate;
+    }
   } catch (e) {}
 }
 

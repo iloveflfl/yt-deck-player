@@ -40,6 +40,11 @@ button { color: inherit; }
   isolation: isolate;
   width: 100vw;
   height: 100vh;
+  /* A column, so the title bar can be as tall as its contents need and the
+     body simply takes the rest. The two absolutely positioned children - the
+     context menu and the modal - are out of flow and unaffected. */
+  display: flex;
+  flex-direction: column;
   border: 1px solid rgba(125, 220, 255, 0.24);
   box-shadow: inset 0 1px 0 rgba(255,255,255,0.06);
   background:
@@ -81,7 +86,8 @@ button { color: inherit; }
 .deck-topline {
   position: relative;
   z-index: 1;
-  height: 22px;
+  flex: 0 0 auto;
+  min-height: 22px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -108,7 +114,8 @@ button { color: inherit; }
 .deck-main {
   position: relative;
   z-index: 1;
-  height: calc(100vh - 22px);
+  flex: 1 1 auto;
+  min-height: 0;
   display: grid;
   grid-template-columns: minmax(142px, 13vw) minmax(290px, 1fr) minmax(310px, 30vw);
   gap: clamp(4px, .55vw, 8px);
@@ -3077,8 +3084,8 @@ body.is-narrow:not(.is-low):not(.is-mini) .top-actions {
 /* deck-main sizes itself off a 22px title bar. With the actions on a second
    line that bar is 42px, and the body ran 21px past the bottom of the shell
    and was cut there. Pin the two-line height so the subtraction stays true. */
-body.is-narrow:not(.is-low):not(.is-mini) .deck-topline { height: 42px; min-height: 42px; }
-body.is-narrow:not(.is-low):not(.is-mini) .deck-main { height: calc(100vh - 42px); }
+/* No height pinned here any more: the shell is a column, so however many
+   rows the bar wraps onto, the body gets exactly what is left. */
 /* Where there is no room for a second line, the labelled buttons trim
    themselves with an ellipsis. The window controls are not in that group and
    are never the thing that gives. */
@@ -3371,3 +3378,22 @@ body.is-narrow .theme-emblem { opacity: 0 !important; }
 @media (min-width: 1201px) {
   body.has-emblem .center-panel .track-meta { max-width: 56%; }
 }
+
+/* Digits that count must not change width while they count. Without this the
+   clock is a different size at 13:01 and 13:56, the track row re-lays out to
+   keep its gaps even, and the mascot beside it creeps sideways once a second. */
+.big-clock,
+.clock-main,
+.time-box,
+#currentTime,
+#durationTime,
+#deckClock,
+#speedLabel {
+  font-family: "Segoe UI Variable", Tahoma, Arial, "Segoe UI", Pretendard, system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+/* The stack holds a clock and a time readout whose digit COUNT can still change
+   (9:59 to 10:00). Reserving the width it needs at its widest stops even that
+   from moving the character. */
+.time-stack { min-width: max-content; }
