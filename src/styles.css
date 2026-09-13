@@ -3397,3 +3397,132 @@ body.is-narrow .theme-emblem { opacity: 0 !important; }
    (9:59 to 10:00). Reserving the width it needs at its widest stops even that
    from moving the character. */
 .time-stack { min-width: max-content; }
+
+/* =========================================================================
+ * The title bar in a side dock
+ *
+ * A bottom dock has 2500px to lay nine controls across and a side dock has
+ * 274. Stretching the same row until it wrapped gave three lines of identical
+ * pills, which is not a design so much as an overflow.
+ *
+ * What it is instead, and why:
+ *
+ *   Window controls are not app controls. Minimise and close do something to
+ *   the window, not to the deck, and every desktop convention puts them apart
+ *   from everything else and out at the corner. They are lifted out of the row
+ *   and pinned top-right, quiet until pointed at, with close the only control
+ *   in the whole bar that turns a warning colour - it is the only one that
+ *   cannot be undone.
+ *
+ *   The rest is grouped by what it acts on. Row two is the deck itself -
+ *   what it is doing, its menu, its language, whether it floats. Row three is
+ *   where the window sits - which edge it is docked to, whether it reserves
+ *   space. Reading order follows that grouping rather than the markup's.
+ *
+ *   One weight for one kind of thing. Every action button is the same height,
+ *   the same radius and the same quiet surface; state is carried by fill, not
+ *   by a second border or a louder outline, so a glance finds what is ON
+ *   rather than counting boxes.
+ * ====================================================================== */
+
+body.is-dock-side .deck-topline {
+  position: relative;
+  /* the corner belongs to the window controls; nothing else may sit under it */
+  padding: 4px 58px 4px 8px;
+  align-content: flex-start;
+  row-gap: 4px;
+}
+
+/* --- row 1: identity ---------------------------------------------------- */
+body.is-dock-side .brand {
+  flex: 1 1 100%;
+  min-width: 0;
+  gap: 6px;
+  justify-content: flex-start;
+}
+body.is-dock-side .brand .theme-chip { max-width: 100%; }
+
+/* --- the window controls, lifted out of the row ------------------------- */
+body.is-dock-side #minBtn,
+body.is-dock-side #closeBtn {
+  position: absolute;
+  top: 5px;
+  width: 22px;
+  min-width: 22px;
+  height: 22px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  border-color: transparent;
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  color: var(--muted);
+  font-size: 9px;
+  line-height: 1;
+  transition: background 140ms ease, color 140ms ease;
+}
+body.is-dock-side #minBtn { right: 32px; }
+body.is-dock-side #closeBtn { right: 6px; }
+body.is-dock-side #minBtn:hover {
+  background: color-mix(in srgb, var(--text) 18%, transparent);
+  color: var(--text);
+}
+/* the one action in the bar that cannot be taken back */
+body.is-dock-side #closeBtn:hover {
+  background: var(--danger, #e5484d);
+  color: #fff;
+  border-color: transparent;
+}
+
+/* --- rows 2 and 3: the deck, then the window ---------------------------- */
+body.is-dock-side .top-actions {
+  flex: 1 1 100%;
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 4px;
+}
+body.is-dock-side .top-actions > * {
+  height: 22px;
+  min-height: 22px;
+  padding: 0 6px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  color: var(--muted);
+  font-size: 9px;
+  letter-spacing: .04em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The widths are what put each control on the row it belongs to, so the
+   grouping survives a change of label length. */
+body.is-dock-side #statusText  { order: 1; grid-column: span 4; }
+body.is-dock-side #accountBtn  { order: 2; grid-column: span 2; }
+body.is-dock-side #langBtn     { order: 3; grid-column: span 3; }
+body.is-dock-side #pinBtn      { order: 4; grid-column: span 3; }
+body.is-dock-side #dockBtn     { order: 5; grid-column: span 6; }
+body.is-dock-side #reserveBtn  { order: 6; grid-column: span 6; }
+
+/* State is a fill, never a second outline. */
+body.is-dock-side .top-actions > .tiny-btn.active {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: color-mix(in srgb, var(--text) 85%, var(--accent));
+}
+body.is-dock-side .top-actions > .tiny-btn:hover {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  color: var(--text);
+}
+/* The status is a readout, not a button: no border, no hover, quieter. */
+body.is-dock-side #statusText {
+  border-color: transparent;
+  background: transparent;
+  font-weight: 900;
+  letter-spacing: .12em;
+  justify-content: flex-start;
+  padding-left: 2px;
+}
