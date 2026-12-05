@@ -2072,8 +2072,18 @@ body.is-dock-side .top-actions .clock-pill { grid-column: span 2; overflow: hidd
 .clock-pill:hover { border-color: color-mix(in srgb, var(--accent) 48%, transparent); }
 .clock-pill .pill-ico { width: 11px; height: 11px; flex: 0 0 11px; fill: var(--accent); display: block; }
 .clock-pill .clock-main { font-variant-numeric: tabular-nums; }
-.clock-pill .clock-colon, .tc-big .clock-colon { display: inline-block; animation: deck-colon 2s ease-in-out infinite; }
-@keyframes deck-colon { 0%, 42% { opacity: 1; } 55%, 88% { opacity: .3; } 100% { opacity: 1; } }
+/* The colon breathes on a two-second cycle. It is a transition flipped by the
+   clock tick (body.colon-dim) rather than an infinite animation: an animation
+   kept the whole window compositing on every display frame, all day, for a
+   fade that takes a quarter of a second. */
+/* Four steps, not a smooth ramp: at this size the eye cannot tell, and each
+   extra frame redraws the blurred top bar the colon sits in. */
+.clock-pill .clock-colon, .tc-big .clock-colon { display: inline-block; transition: opacity .26s steps(4, end); }
+body.colon-dim .clock-colon { opacity: .3; }
+@media (prefers-reduced-motion: reduce) {
+  .clock-colon { transition: none !important; }
+  body.colon-dim .clock-colon { opacity: 1; }
+}
 .clock-pill .clock-extra { display: none; color: var(--muted); font-weight: 800; letter-spacing: .02em; }
 .clock-pill:hover .clock-extra { display: inline; }
 .clock-pill .pill-ring { width: 13px; height: 13px; flex: 0 0 13px; display: block; transform: rotate(-90deg); }
@@ -2118,7 +2128,7 @@ body.is-mini .clock-pill.alarm-afterglow { display: inline-flex; }
   border-color: color-mix(in srgb, var(--accent) 40%, transparent);
   background: color-mix(in srgb, var(--accent) 9%, transparent);
 }
-.big-clock .clock-colon { display: inline-block; animation: deck-colon 2s ease-in-out infinite; }
+.big-clock .clock-colon { display: inline-block; transition: opacity .26s steps(4, end); }
 .big-clock .pill-ico { width: 15px; height: 15px; flex: 0 0 15px; fill: var(--accent); display: block; }
 .big-clock .pill-ring { width: 19px; height: 19px; flex: 0 0 19px; display: block; transform: rotate(-90deg); }
 .big-clock .pill-ring .ring-bg { stroke: color-mix(in srgb, var(--accent) 24%, transparent); }

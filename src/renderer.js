@@ -189,6 +189,8 @@ const I18N = {
     ytRestrictedSkip: '연령 제한 곡을 건너뛰었습니다',
     ytBlockedSkip: '유튜브가 재생을 거부해 건너뛰었습니다',
     ytStalledSkip: '유튜브 화면이 시작되지 않아 건너뛰었습니다',
+    ytAdNotice: '유튜브가 광고 차단을 감지해 경고를 띄웠습니다 · ☰ 메뉴에서 광고 처리를 끄면 사라집니다',
+    ytAdNoticeSkip: '유튜브가 광고 차단을 이유로 재생을 멈춰 건너뛰었습니다 · ☰ 메뉴에서 광고 처리를 끌 수 있습니다',
     alarmChipTip: '알람 · 클릭: 시간 카드',
     minShort: '분',
   },
@@ -369,6 +371,8 @@ const I18N = {
     ytRestrictedSkip: 'Skipped an age-restricted track',
     ytBlockedSkip: 'Skipped: YouTube refused to play this one',
     ytStalledSkip: 'Skipped: the YouTube view never started',
+    ytAdNotice: 'YouTube detected ad blocking and put up a warning · turn ad handling off in the ☰ menu to clear it',
+    ytAdNoticeSkip: 'Skipped: YouTube held playback over ad blocking · ad handling can be turned off in the ☰ menu',
     alarmChipTip: 'Alarm · click: time card',
     minShort: 'min',
   },
@@ -607,14 +611,20 @@ function onPlayerReady() {
 }
 
 function onPlayerStateChange(event) {
+  // The in-deck view owns playback while it is up. The embedded player is only
+  // stopped underneath it, and what it reports while being stopped (paused,
+  // unstarted, occasionally ended) must not repaint the deck or move the queue.
+  if (ytMode) return;
   if (event.data === YT.PlayerState.PLAYING) {
     updatePlayButtonLabel(true);
     applyPlaybackRate();
     setStatus(onboardDirty ? 'PENDING' : 'PLAY');
+    sampleProgressNow();
   }
   if (event.data === YT.PlayerState.PAUSED) {
     updatePlayButtonLabel(false);
     setStatus(onboardDirty ? 'PENDING' : 'PAUSE');
+    sampleProgressNow({ snap: true });
   }
   if (event.data === YT.PlayerState.ENDED) {
     handleNaturalEnd();
@@ -668,6 +678,10 @@ async function handleEmbedRefusal(item) {
 }
 
 function onPlayerError(event) {
+  // An error from the stopped embed while the in-deck view is playing is about
+  // a video the deck has already moved on from. Acting on it restarted the
+  // view's page load a second into the track.
+  if (ytMode) return;
   const code = event?.data;
   if ((code === 101 || code === 150) && currentItem?.videoId) {
     handleEmbedRefusal(currentItem);
@@ -741,16 +755,24 @@ function flushLocalSave() {
   }
 }
 
+// The stamp goes last: the loaded state carries the schemaVersion and savedAt
+// it was read with, and spreading it afterwards kept writing those old values
+// back - the file claimed to have been saved on the day it was first created.
+function persistentSnapshot() {
+  return {
+    ...stateForPersistence(),
+    schemaVersion: 24,
+    app: 'YTDeckPlayer',
+    savedAt: new Date().toISOString(),
+  };
+}
+
 function schedulePersistentSave() {
   if (!window.deckAPI?.savePersistentState) return;
   clearTimeout(persistentSaveTimer);
   persistentSaveTimer = window.setTimeout(() => {
-    window.deckAPI.savePersistentState({
-      schemaVersion: 24,
-      app: 'YTDeckPlayer',
-      savedAt: new Date().toISOString(),
-      ...stateForPersistence(),
-    }).catch((err) => console.warn('Persistent save failed:', err));
+    window.deckAPI.savePersistentState(persistentSnapshot())
+      .catch((err) => console.warn('Persistent save failed:', err));
   }, 250);
 }
 
@@ -2217,6 +2239,7 @@ function trackBeatSeconds(item) {
 // Changing a running animation's duration restarts it; changing its playback
 // rate does not, so the tempo is carried here instead.
 const MASCOT_NOMINAL_BEAT = 0.55;
+const MASCOT_FPS = 30;
 function applyMascotTempo() {
   try {
     const el = document.querySelector('.theme-mascot');
@@ -2228,6 +2251,21 @@ function applyMascotTempo() {
       // it carries on from there; assigning playbackRate would jump it.
       if (typeof anim.updatePlaybackRate === 'function') anim.updatePlaybackRate(rate);
       else anim.playbackRate = rate;
+      // A continuously interpolated animation makes the whole window composite
+      // at the display's refresh rate - 165 times a second on a fast monitor,
+      // for a character that sways a few pixels. Quantising the iteration to
+      // about thirty positions a second looks the same and costs a fraction;
+      // the easing between keyframes still applies on top of it. Themes that
+      // already animate in steps (hologram, pixelquest) are left as drawn.
+      try {
+        const timing = anim.effect && anim.effect.getTiming ? anim.effect.getTiming() : null;
+        const seconds = timing ? Number(timing.duration) / 1000 / rate : 0;
+        const stepped = /steps\(/.test(getComputedStyle(el).animationTimingFunction || '');
+        if (!stepped && seconds > 0 && isFinite(seconds)) {
+          const steps = Math.max(2, Math.round(seconds * MASCOT_FPS));
+          anim.effect.updateTiming({ easing: `steps(${steps}, end)` });
+        }
+      } catch (e) {}
     }
   } catch (e) {}
 }
@@ -2241,6 +2279,7 @@ function clampSpeed(rate) {
 
 function startProgressTimer() {
   if (progressTimer) clearInterval(progressTimer);
+  if (progressFrameTimer) { clearTimeout(progressFrameTimer); progressFrameTimer = null; }
   if (progressRaf) cancelAnimationFrame(progressRaf);
   if (progressRewindRaf) cancelAnimationFrame(progressRewindRaf);
   isRewindingProgress = false;
@@ -2255,7 +2294,7 @@ function startProgressTimer() {
   };
   sampleProgressNow({ snap: true });
   progressTimer = setInterval(() => sampleProgressNow(), 900);
-  progressRaf = requestAnimationFrame(progressFrame);
+  kickProgressFrame();
 }
 
 function visualProgressAt(now = performance.now()) {
@@ -2287,7 +2326,9 @@ function sampleProgressNow(options = {}) {
 
     lastProgressSample = { time: actual, duration, sampledAt: now, state: stateNow };
     smoothProgress.duration = duration;
+    const wasPlaying = smoothProgress.playing;
     smoothProgress.playing = stateNow === YT.PlayerState.PLAYING;
+    if (smoothProgress.playing && !wasPlaying) kickProgressFrame();
     smoothProgress.rate = rate;
     smoothProgress.lastFrameAt = now;
 
@@ -2303,18 +2344,70 @@ function sampleProgressNow(options = {}) {
   } catch {}
 }
 
+// The bar used to be restyled on every display frame, playing or not. On a
+// 165Hz monitor that is 165 style writes and a forced layout (the clientWidth
+// read) each second for a bar that moves a few pixels in that time, and it
+// kept the whole window compositing at full rate even while idle. Now the
+// width is cached, nothing is written unless it would look different, and the
+// loop only runs as often as the bar can visibly move.
+let progressWidthCache = -1;
+let progressPainted = { cur: '', dur: '', knobX: -1, frac: -1 };
+let progressFrameTimer = null;
+
+function progressTrackWidth() {
+  if (progressWidthCache < 0) progressWidthCache = els.progressWrap?.clientWidth || 0;
+  return progressWidthCache;
+}
+
 function paintProgress(cur, dur) {
-  els.currentTime.textContent = formatTime(cur);
-  els.durationTime.textContent = formatTime(dur);
-  const pct = dur > 0 ? Math.min(100, Math.max(0, (cur / dur) * 100)) : 0;
-  const frac = pct / 100;
+  const curText = formatTime(cur);
+  const durText = formatTime(dur);
+  if (curText !== progressPainted.cur) { progressPainted.cur = curText; els.currentTime.textContent = curText; }
+  if (durText !== progressPainted.dur) { progressPainted.dur = durText; els.durationTime.textContent = durText; }
+  const frac = dur > 0 ? Math.min(1, Math.max(0, cur / dur)) : 0;
+  const progressWidth = progressTrackWidth();
+  // A quarter of a pixel is finer than anything the eye can follow here.
+  const knobX = Math.round(Math.max(0, Math.min(progressWidth, progressWidth * frac)) * 4) / 4;
+  if (knobX === progressPainted.knobX && Math.abs(frac - progressPainted.frac) < 0.0005) return;
+  progressPainted.knobX = knobX;
+  progressPainted.frac = frac;
   els.progressFill.style.width = '100%';
   els.progressFill.style.transform = `scaleX(${frac})`;
-  const progressWidth = els.progressWrap?.clientWidth || 0;
-  const knobX = Math.max(0, Math.min(progressWidth, progressWidth * frac));
   els.progressKnob.style.left = '0px';
   els.progressKnob.style.transform = `translate(${knobX}px, -50%) translateX(-50%)`;
-  els.progressKnob.style.setProperty('--knob-pos', `${pct}%`);
+}
+
+// How long until the bar could next look different. While playing that is the
+// time the knob takes to cross half a pixel; stopped, it is just a slow
+// heartbeat so a state change is never more than a moment away.
+function progressFrameDelay() {
+  if (isScrubbingProgress) return 0;
+  if (!smoothProgress.playing) return 250;
+  const dur = smoothProgress.duration || 0;
+  const width = progressTrackWidth();
+  if (!(dur > 0) || !(width > 0)) return 250;
+  const pxPerSecond = (width * (smoothProgress.rate || 1)) / dur;
+  return Math.min(250, Math.max(0, 500 / pxPerSecond));
+}
+
+function scheduleProgressFrame() {
+  const delay = progressFrameDelay();
+  if (delay < 20) {
+    progressRaf = requestAnimationFrame(progressFrame);
+    return;
+  }
+  progressFrameTimer = window.setTimeout(() => {
+    progressFrameTimer = null;
+    progressRaf = requestAnimationFrame(progressFrame);
+  }, delay);
+}
+
+// Restart the loop right now - for the moments that cannot wait out a slow
+// heartbeat: a scrub starting, playback starting, the window being resized.
+function kickProgressFrame() {
+  if (progressFrameTimer) { clearTimeout(progressFrameTimer); progressFrameTimer = null; }
+  if (progressRaf) cancelAnimationFrame(progressRaf);
+  progressRaf = requestAnimationFrame(progressFrame);
 }
 
 function progressFrame(now) {
@@ -2326,7 +2419,7 @@ function progressFrame(now) {
     }
     paintProgress(cur, smoothProgress.duration || lastProgressSample.duration || currentItem?.duration || scrubPreview.duration || 0);
   }
-  progressRaf = requestAnimationFrame(progressFrame);
+  scheduleProgressFrame();
 }
 
 function updateProgress() {
@@ -2507,7 +2600,7 @@ function progressKnobFlow() {
 
 function playOrPause() {
   leaveBrowserMode();
-  if (ytMode) { ytSendCommand('toggle'); return; }
+  if (ytMode) { ytMode.userPaused = true; ytSendCommand('toggle'); return; }
   if (!ready) return;
   const stateCode = player.getPlayerState?.();
   if (stateCode === YT.PlayerState.PLAYING) {
@@ -2563,6 +2656,13 @@ function getNextItem(forceStart = false) {
   return pool[sequentialIndex];
 }
 
+// A deck left running for days plays thousands of tracks; nobody steps back
+// through more than a few of them.
+function pushHistory(item) {
+  historyStack.push(item);
+  if (historyStack.length > 300) historyStack.splice(0, historyStack.length - 200);
+}
+
 function itemKey(item) {
   if (!item) return '';
   return `${item.type}:${item.videoId || item.youtubePlaylistId || item.playlistId}`;
@@ -2604,16 +2704,20 @@ async function playNext(forceStart = false, opts = {}) {
     return;
   }
 
-  if (currentItem && !opts.skipHistory && itemKey(currentItem) !== itemKey(next)) historyStack.push(currentItem);
+  if (currentItem && !opts.skipHistory && itemKey(currentItem) !== itemKey(next)) pushHistory(currentItem);
   playItem(next);
 }
 
 
 function playPrevious() {
   leaveBrowserMode();
-  if (ytMode) stopYouTubeMode();
   if (!ready) return;
   const prev = historyStack.pop();
+  // Nothing to go back to means "restart this track". In the in-deck view
+  // that used to tear the view down and seek the stopped embed instead, which
+  // simply ended playback.
+  if (!prev && ytMode) { if (!ytMode.ad) ytSendCommand('seek', 0); return; }
+  if (ytMode) stopYouTubeMode();
   if (prev) {
     // Move the sequential cursor back with the listener. Without this, going
     // back one track and letting it finish resumed from wherever playback had
@@ -2713,6 +2817,11 @@ function playItem(item) {
   if (item.type === 'track') {
     player.loadVideoById({ videoId: item.videoId, startSeconds: 0, suggestedQuality: 'small' });
     window.setTimeout(() => {
+      // Only for the track this timer was set for. A quick skip onto a track
+      // that plays in the in-deck view leaves the embed stopped (which reads
+      // as cued/unstarted), and nudging it then started the previous video
+      // playing underneath the new one.
+      if (ytMode || currentItem !== item) return;
       try {
         const st = player.getPlayerState?.();
         if (st === YT.PlayerState.CUED || st === YT.PlayerState.UNSTARTED) player.playVideo?.();
@@ -2728,9 +2837,12 @@ function playItem(item) {
 }
 
 function refreshCurrentTitleFromPlayer() {
-  if (!currentItem || !player?.getVideoData) return;
+  if (!currentItem || ytMode || !player?.getVideoData) return;
   try {
     const data = player.getVideoData();
+    // After a fast skip the player can still be holding the previous video,
+    // and its channel name used to be written onto the new track.
+    if (data?.video_id && currentItem.videoId && data.video_id !== currentItem.videoId) return;
     if (data?.title && (!currentItem.title || currentItem.title === currentItem.videoId || currentItem.title.startsWith('YouTube video'))) {
       currentItem.title = data.title;
       setTrackTitleText(composeTrackTitle(currentItem));
@@ -2992,6 +3104,7 @@ function beginProgressScrub(event) {
   try { els.progressWrap.setPointerCapture?.(event.pointerId); } catch {}
   scrubPreview = { time: info.time, duration: info.duration, lastSeekAt: 0 };
   updateScrubPreview(event, { force: true });
+  kickProgressFrame();
 }
 
 function moveProgressScrub(event) {
@@ -3240,8 +3353,20 @@ function updateClock() {
     suffix = `<span class="pill-timer">${escapeHtml(t('sleepLast'))}</span>`;
   }
   pill.classList.toggle('timer-active', deckTimer.running || sleepArmed);
-  setHtmlIfChanged(pill, `pill:${icon}:${hh}:${mm}:${ss}:${suffix}`, `${deckPillIcon(icon)}<span class="clock-main">${hh}<span class="clock-colon">:</span>${mm}</span>${suffix || `<span class="clock-extra">:${ss} · ${escapeHtml(day)}</span>`}`);
-  pill.title = deckTimer.running || sleepArmed ? t('timerChipTip') : t('clockTitle');
+  // The seconds are only shown on hover, so they are written into their own
+  // node rather than rebuilding the whole pill once a second for them.
+  setHtmlIfChanged(pill, `pill:${icon}:${hh}:${mm}:${suffix}`, `${deckPillIcon(icon)}<span class="clock-main">${hh}<span class="clock-colon">:</span>${mm}</span>${suffix || '<span class="clock-extra"></span>'}`);
+  if (!suffix) {
+    const extra = pill.querySelector('.clock-extra');
+    const extraText = `:${ss} · ${day}`;
+    if (extra && extra.textContent !== extraText) extra.textContent = extraText;
+  }
+  const tip = deckTimer.running || sleepArmed ? t('timerChipTip') : t('clockTitle');
+  if (pill.title !== tip) pill.title = tip;
+  // The colon breathes on a two-second cycle. As a CSS animation it ran on
+  // every display frame forever; flipping one class from this tick lets a
+  // short transition do the fade, and nothing is drawn in between.
+  document.body.classList.toggle('colon-dim', now.getSeconds() % 2 === 1);
 }
 
 // Time cluster in the center panel — three separate instruments that can all
@@ -3718,7 +3843,7 @@ function playTrackFromBrowser(item) {
   if (idx >= 0) sequentialIndex = idx;
   else if (pool.length) window.setTimeout(() => setSubtitle(t('tbOffBoard')), 1400);
   queueBag = queueBag.filter((queued) => itemKey(queued) !== key);
-  if (currentItem && itemKey(currentItem) !== key) historyStack.push(currentItem);
+  if (currentItem && itemKey(currentItem) !== key) pushHistory(currentItem);
   playItem(item);
 }
 
@@ -3813,6 +3938,7 @@ function markRestricted(videoId) {
   saveState();
 }
 
+let ytNoticeRetriedId = null;
 function isRestricted(item) {
   return Boolean(item && item.videoId && restrictedSet().has(item.videoId));
 }
@@ -4175,6 +4301,11 @@ function stopYouTubeMode() {
 
 function handleYtEvent(payload) {
   if (!ytMode || !payload) return;
+  // Reports are stamped with the video they are about. The page of the track
+  // that just finished can still be talking while the next one loads - a
+  // second "ended" for it used to be taken as the new track ending, and the
+  // deck skipped a song whenever two in-deck tracks played back to back.
+  if (payload.videoId && payload.videoId !== ytMode.videoId) return;
   if (payload.type === 'blocked') {
     const blockedItem = ytMode.item;
     stopYouTubeMode();
@@ -4193,6 +4324,35 @@ function handleYtEvent(payload) {
     if (ytMode.blocked) { ytMode.blocked = false; setSubtitle(t('ytRestrictedBadge'), { sticky: true }); }
     ytMode.ready = true;
     ytMode.ad = !!payload.ad;
+    // YouTube's ad-blocker notice is hidden along with the rest of the site's
+    // dialogs, so say it here - once per track. When YouTube also holds the
+    // player at the start, the track used to sit at 0:00 for good; after a few
+    // seconds of that (and only if the listener did not pause it) move on.
+    if (payload.adNotice) {
+      if (!ytMode.adNoticeShown) {
+        ytMode.adNoticeShown = true;
+        setSubtitle(t('ytAdNotice'), { duration: 9000 });
+      }
+      const held = payload.paused && !payload.ad && !ytMode.userPaused && (Number(payload.time) || 0) < 1;
+      ytMode.heldReports = held ? (ytMode.heldReports || 0) + 1 : 0;
+      if (ytMode.heldReports >= 8) {
+        // The first time, load the same track again: by now the view has
+        // dropped to plain-speed ads, and that normally clears the hold.
+        const heldItem = ytMode.item;
+        if (heldItem && ytNoticeRetriedId !== heldItem.videoId) {
+          ytNoticeRetriedId = heldItem.videoId;
+          stopYouTubeMode();
+          window.deckAPI?.ytStop?.();
+          playItem(heldItem);
+          return;
+        }
+        stopYouTubeMode();
+        setStatus('SKIP');
+        setSubtitle(t('ytAdNoticeSkip'), { duration: 9000 });
+        handlePlaybackErrorSkip();
+        return;
+      }
+    }
     els.progressWrap?.classList.toggle('ad-locked', !!payload.ad);
     updatePlayButtonLabel(!payload.paused);
     if (payload.ad) {
@@ -4220,7 +4380,9 @@ function handleYtEvent(payload) {
       const diff = time - predicted;
       const snap = payload.paused || Math.abs(diff) > 2.25;
       smoothProgress.duration = duration;
+      const wasPlaying = smoothProgress.playing;
       smoothProgress.playing = !payload.paused;
+      if (smoothProgress.playing && !wasPlaying) kickProgressFrame();
       smoothProgress.rate = clampSpeed(state.playback.playbackRate || 1);
       smoothProgress.lastFrameAt = now;
       if (snap) {
@@ -4381,12 +4543,20 @@ function wireEvents() {
   });
 
   window.addEventListener('resize', () => { updateLayoutClass(); scheduleYtBounds(); });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) scheduleYtBounds(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { scheduleYtBounds(); kickProgressFrame(); } });
   new ResizeObserver(() => { updateLayoutClass(); scheduleYtBounds(); }).observe(document.body);
+  // The bar's width is read from here instead of on every paint.
+  if (els.progressWrap) {
+    new ResizeObserver(() => {
+      progressWidthCache = -1;
+      progressPainted.knobX = -1;
+      kickProgressFrame();
+    }).observe(els.progressWrap);
+  }
 
   window.addEventListener('beforeunload', () => {
     try { flushLocalSave(); } catch {}
-    try { window.deckAPI?.savePersistentState?.({ schemaVersion: 24, app: 'YTDeckPlayer', savedAt: new Date().toISOString(), ...stateForPersistence() }); } catch {}
+    try { window.deckAPI?.savePersistentState?.(persistentSnapshot()); } catch {}
   });
 
   document.addEventListener('keydown', (e) => {

@@ -4,6 +4,7 @@ const fs = require('fs');
 const http = require('http');
 const { spawn, execFileSync } = require('child_process');
 const crypto = require('crypto');
+const os = require('os');
 
 let mainWindow = null;
 let tray = null;
@@ -44,6 +45,9 @@ let ytViewDressed = false;
 // The video the deck asked for. Anything else showing up in the view is the
 // watch page deciding for itself, which it does at the end of a track.
 let ytWantedVideoId = null;
+// The video whose document is actually loaded in the view right now, which
+// lags the wanted one for as long as a navigation is in flight.
+let ytCommittedVideoId = null;
 let ytLastVolume = null;
 let ytLastRate = null;
 let ytLastTrackSeconds = null;
@@ -81,6 +85,17 @@ const AD_BLOCK_PATTERNS = [
   '*://s.youtube.com/api/stats/*',
 ];
 let adHandlingEnabled = true;
+// How fast an ad is run through. 16x used to be the figure, and YouTube answers
+// that with its "ad blockers are not allowed" notice and a held player:
+// measured over the same restricted tracks, 16x drew the notice on 9 of 10 and
+// left 4-6 of them stuck at 0:00, whether or not the request filter was on;
+// 2x and 1x drew none in 8 each. So 2x, and if the notice ever does appear the
+// rest of the session runs ads at 1x (still muted, still auto-skipped).
+const AD_DRIVE_RATE = 2;
+let adDriveRate = AD_DRIVE_RATE;
+// YTDECK_MUTE=1 keeps every webContents silent, for test runs.
+const TEST_MUTE = !!process.env.YTDECK_MUTE;
+if (TEST_MUTE) app.on('web-contents-created', (_e, wc) => { try { wc.setAudioMuted(true); } catch {} });
 let adBlockCount = 0;
 let adSkipCount = 0;
 let adFilterInstalled = false;
@@ -123,6 +138,23 @@ function appBarLogPath() {
   } catch {
     return path.join(app.getPath('temp'), 'ytdeck-appbar-debug.log');
   }
+}
+
+// The log is appended to for the life of the install and nothing ever read it
+// back, so it only grew. Keep the recent tail; that is the part worth having.
+function trimAppBarLog() {
+  try {
+    const file = appBarLogPath();
+    const size = fs.statSync(file).size;
+    if (size < 512 * 1024) return;
+    const keep = 128 * 1024;
+    const fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(keep);
+    fs.readSync(fd, buf, 0, keep, size - keep);
+    fs.closeSync(fd);
+    const text = buf.toString('utf8');
+    fs.writeFileSync(file, text.slice(text.indexOf('\n') + 1), 'utf8');
+  } catch {}
 }
 
 function appendAppBarLog(message, details = null) {
@@ -625,8 +657,14 @@ function removeStaleAppBarFromPreviousRun() {
     if (!fs.existsSync(helper)) return;
     const mine = hwndToString();
     const survivors = [];
+    // A reservation lives in the shell and cannot outlast a restart of the
+    // machine, so a record older than this boot points at nothing. Dropping it
+    // here saves starting PowerShell (a second or two, blocking) on the first
+    // launch after every reboot.
+    const bootedAt = Date.now() - os.uptime() * 1000;
     for (const rec of records) {
       if (rec.hwnd === mine) { survivors.push(rec); continue; }
+      if (Number.isFinite(Number(rec.at)) && Number(rec.at) < bootedAt - 60000) continue;
       appendAppBarLog('Removing stale AppBar left by a previous run', rec);
       // Blocking on purpose: this runs once at startup before any dock is
       // registered, and a surviving ghost strip corrupts every later dock
@@ -1117,6 +1155,7 @@ app.on('second-instance', () => {
 
 app.whenReady().then(async () => {
   app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+  trimAppBarLog();
   removeLegacyAccountArtifacts();
   removeStaleAppBarFromPreviousRun();
   reserveSpaceEnabled = readPersistedReserveSpace();
@@ -1459,19 +1498,20 @@ const YT_VIEW_BRIDGE = `(() => {
 
   // Running the ad out instead of waiting for it. An ad plays in the same media
   // element as the track, so its clock answers to playbackRate exactly like any
-  // other video: a 30s pre-roll measured 4.25s of wall time at 16x. The player
+  // other video. This ran at 16x once; YouTube notices that and holds the
+  // player (see AD_DRIVE_RATE in the main process), so it is 2x at most. The player
   // puts the rate back whenever the pod moves to its next ad, so this holds the
   // rate rather than setting it once.
   //
   // The whole risk of this feature is the rate outliving the ad and the deck's
-  // own music playing back at 16x, so the driver is written to fail closed:
+  // own music playing back sped up, so the driver is written to fail closed:
   // - the rate is only ever raised while the ad markers are up,
   // - it is put back the instant they go, from a 100ms loop rather than the
   //   500ms report tick, so the exposure is a tenth of a second at worst,
   // - a break that never clears (the markers do occasionally stick) gives up
   //   after AD_DRIVE_CAP and will not drive again until they have been gone,
   // - and anything longer than an ad could plausibly be is not driven at all.
-  const AD_RATE = 16;
+  let adRate = 2;
   const AD_DRIVE_CAP = 15000;
   const AD_MAX_DURATION = 300;
   let adSpeedEnabled = true;
@@ -1517,10 +1557,10 @@ const YT_VIEW_BRIDGE = `(() => {
     if (!driving) { driving = true; driveStartedAt = Date.now(); }
     if (Date.now() - driveStartedAt > AD_DRIVE_CAP) { driveGaveUp = true; stopDriving(v); return; }
     if (!v) return;
-    // Sixteen times the speed is sixteen times the noise, so it goes silent
+    // Nobody asked to hear the ad, at any speed, so it goes silent
     // while it runs. The deck's own volume is untouched underneath.
     if (!v.muted) { try { v.muted = true; adMuted = true; } catch (e) {} }
-    if (Math.abs(v.playbackRate - AD_RATE) > 0.01) { try { v.playbackRate = AD_RATE; } catch (e) {} }
+    if (Math.abs(v.playbackRate - adRate) > 0.01) { try { v.playbackRate = adRate; } catch (e) {} }
   };
   setInterval(driveAd, 100);
 
@@ -1635,12 +1675,27 @@ const YT_VIEW_BRIDGE = `(() => {
   // instead of waiting to notice on a poll.
   try {
     const watcher = new MutationObserver(() => {
+      // A watch page mutates constantly. Once the player's element is bound
+      // and still in the document there is nothing to look for, and searching
+      // the whole page on every mutation was most of what this script cost.
+      if (mediaBoundTo && mediaBoundTo.isConnected) return;
       const v = pick();
       if (v) bindMedia(v);
     });
     watcher.observe(document.documentElement, { childList: true, subtree: true });
   } catch (e) {}
 
+  // YouTube's "ad blockers are not allowed" notice. The deck's stylesheet hides
+  // site dialogs, this one included, so when YouTube also holds the player the
+  // track just sat at 0:00 with nothing on screen to say why. It is reported
+  // so the deck can say what happened; nothing here dismisses or works around
+  // the notice.
+  const adNotice = () => {
+    try {
+      const el = document.querySelector('ytd-enforcement-message-view-model');
+      return !!(el && (el.textContent || '').trim());
+    } catch (e) { return false; }
+  };
   const gate = () => {
     const el = document.querySelector('.ytp-error, yt-playability-error-supported-renderers, #error-screen [class*=reason]');
     if (!el) return '';
@@ -1806,13 +1861,14 @@ const YT_VIEW_BRIDGE = `(() => {
     // YouTube repaints its own theme background on navigations within the page.
     paintCanvas();
     skin.sync(ad);
-    report('progress', { time: v.currentTime || 0, duration: v.duration || 0, paused: !!v.paused, ad: ad, rate: v.playbackRate || 1 });
+    report('progress', { time: v.currentTime || 0, duration: v.duration || 0, paused: !!v.paused, ad: ad, rate: v.playbackRate || 1, adNotice: adNotice() });
     if (!ad && v.ended) { if (lastState !== 'ended') { lastState = 'ended'; report('ended'); } }
     else if (v.ended === false) { lastState = ''; }
   }, 500);
   window.__deckCmd = (cmd, value) => {
     // Whether ads are handled at all is the deck's setting, and it can arrive
     // before there is a player, so it is answered before the pick() below.
+    if (cmd === 'adrate') { adRate = Math.max(1, Math.min(2, Number(value) || 1)); return true; }
     if (cmd === 'adspeed') { adSpeedEnabled = value !== false; if (!adSpeedEnabled) stopDriving(pick()); return true; }
     // Arrives before there is a player, like volume, so it is answered here.
     if (cmd === 'trackseconds') { trackSeconds = Math.max(0, Number(value) || 0); return true; }
@@ -1847,6 +1903,10 @@ const YT_VIEW_BRIDGE = `(() => {
 // to be made here: sendInputEvent puts a real one into the view, addressed to
 // the view alone. It does not touch the OS cursor and cannot reach any other
 // window. Coordinates come from the bridge in the view's own CSS pixels.
+function ytVideoIdOf(url) {
+  try { return new URL(url).searchParams.get('v') || ''; } catch { return ''; }
+}
+
 function pressYtView(x, y) {
   if (!ytView) return false;
   // The coordinates come from the page, so treat them as input: a press has to
@@ -1947,6 +2007,7 @@ function muteYtView() {
 }
 
 function unmuteYtView() {
+  if (TEST_MUTE) return;
   clearTimeout(ytUnmuteTimer);
   ytUnmuteTimer = null;
   try { ytView?.webContents.setAudioMuted(false); } catch {}
@@ -2009,6 +2070,15 @@ function ensureYtView() {
       // The first progress report means the page is past its build-up and the
       // skin has been drawn, so there is finally something worth showing.
       if (ytViewDressed && (payload.type === 'progress' || payload.type === 'blocked')) revealYtView();
+      if (payload.type === 'progress' && payload.adNotice && adDriveRate > 1) {
+        adDriveRate = 1;
+        appendAppBarLog('Ad notice seen; ads run at 1x for the rest of this session');
+        ytView?.webContents.executeJavaScript('window.__deckCmd && window.__deckCmd("adrate", 1);true').catch(() => {});
+      }
+      // Stamp the report with the video it came from. The renderer drops
+      // anything that is not about the track it currently has up, which is
+      // what stops a finished page's last words being taken for the next one.
+      try { payload.videoId = ytVideoIdOf(ytView.webContents.getURL()); } catch {}
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('yt-view-event', payload);
     } catch {}
   });
@@ -2016,16 +2086,27 @@ function ensureYtView() {
   // sidebars and comments, so dressing it there is what keeps the deck from
   // showing a half-built YouTube page. did-finish-load repeats it because a
   // late-arriving stylesheet can otherwise win; both calls are idempotent.
+  let dressCssKey = null;
   const dress = () => {
+    const wc = ytView?.webContents;
+    if (!wc || wc.isDestroyed()) return;
+    // The parked view sits on about:blank. Dressing that installed the whole
+    // bridge - five timers and an observer - in an empty page for nothing.
+    if (!/^https:\/\/([a-z0-9-]+\.)?youtube\.com\//i.test(wc.getURL() || '')) return;
     ytViewDressed = true;
     ytViewRadiusPushed = null;
-    ytView?.webContents.insertCSS(YT_VIEW_CSS).catch(() => {});
+    // dom-ready and did-finish-load both land here, and each used to leave its
+    // own copy of the stylesheet in the page. Put the new one in, then take
+    // the previous one out, so there is one copy and never a moment with none.
+    const previousCss = dressCssKey;
+    dressCssKey = wc.insertCSS(YT_VIEW_CSS).catch(() => null);
+    if (previousCss) previousCss.then((key) => { if (key && !wc.isDestroyed()) wc.removeInsertedCSS(key).catch(() => {}); });
     ytView?.webContents.executeJavaScript(YT_VIEW_BRIDGE)
       .then(() => {
         // Hand the new document the deck's settings straight away; the bridge
         // holds them until a player exists. Until this lands the audio gate is
         // still shut, so nothing is ever audible at YouTube's own level first.
-        const calls0 = ['window.__deckCmd("adspeed", ' + JSON.stringify(adHandlingEnabled) + ')'];
+        const calls0 = ['window.__deckCmd("adrate", ' + JSON.stringify(adDriveRate) + ')', 'window.__deckCmd("adspeed", ' + JSON.stringify(adHandlingEnabled) + ')'];
         if (ytLastTrackSeconds !== null) calls0.push('window.__deckCmd("trackseconds", ' + JSON.stringify(ytLastTrackSeconds) + ')');
         if (ytLastVolume === null && ytLastRate === null) {
           return ytView?.webContents.executeJavaScript(calls0.join(';') + ';true');
@@ -2047,20 +2128,35 @@ function ensureYtView() {
   // at the end of a track and starts playing whatever YouTube recommends - with
   // the deck still showing the finished track and its own queue untouched. That
   // arrives as an in-page navigation, so will-navigate never sees it.
-  const watchedVideoId = (url) => {
-    try { return new URL(url).searchParams.get('v'); } catch { return null; }
-  };
+  const watchedVideoId = (url) => ytVideoIdOf(url) || null;
   const refuseWandering = (url) => {
     const id = watchedVideoId(url);
     if (!id || !ytWantedVideoId || id === ytWantedVideoId) return;
     appendAppBarLog('View wandered off the queue', { wanted: ytWantedVideoId, got: id });
     // Park first so nothing the deck did not choose is ever audible, then let
     // the renderer move the queue on if the end report has not already.
+    const finishedId = ytWantedVideoId;
+    // One wander arrives as two navigations (in-page, then committed). Clearing
+    // this makes the second a no-op instead of a second "ended" - which, with
+    // the next in-deck track already starting, skipped that track too.
+    ytWantedVideoId = null;
     parkYtView();
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('yt-view-event', { type: 'ended' });
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('yt-view-event', { type: 'ended', videoId: finishedId });
   };
-  ytView.webContents.on('did-navigate-in-page', (_event, url) => refuseWandering(url));
-  ytView.webContents.on('did-navigate', (_event, url) => refuseWandering(url));
+  // Only the document of the track the deck asked for can wander off it. While
+  // the next track is still loading, the page that just finished is alive for
+  // a moment longer and follows its own autoplay; that showed up here as the
+  // NEW track wandering, and the deck parked and skipped a song it had not
+  // even started. A page that is about to be replaced is simply ignored.
+  ytView.webContents.on('did-navigate-in-page', (_event, url, isMainFrame) => {
+    if (isMainFrame === false) return;
+    if (!ytCommittedVideoId || ytCommittedVideoId !== ytWantedVideoId) return;
+    refuseWandering(url);
+  });
+  ytView.webContents.on('did-navigate', (_event, url) => {
+    ytCommittedVideoId = ytVideoIdOf(url) || null;
+    refuseWandering(url);
+  });
   ytView.webContents.on('will-navigate', (event, url) => {
     const id = watchedVideoId(url);
     if (id && ytWantedVideoId && id !== ytWantedVideoId) event.preventDefault();
@@ -2103,6 +2199,9 @@ ipcMain.handle('yt:play', async (_event, videoId) => {
   const view = ensureYtView();
   if (!view) return { ok: false, message: 'view unavailable' };
   ytWantedVideoId = String(videoId);
+  // Whatever is loaded now is not the document this request is waiting for,
+  // even if it happens to be the same video being played again.
+  ytCommittedVideoId = null;
   holdYtView();
   try {
     await view.webContents.loadURL(`https://www.youtube.com/watch?v=${videoId}&autoplay=1`);
