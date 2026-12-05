@@ -56,6 +56,19 @@ const I18N = {
     play: '재생',
     pause: '일시정지',
     next: '다음',
+    pinLabel: '고정',
+    dockLabel: '위치',
+    dockFree: '위치 자유',
+    reserveLabel: '자리 확보',
+    reserveFailed: '확보 실패',
+    bassLabel: '저음',
+    speedShort: '배속',
+    language: '언어',
+    takeOffBoard: '온보드에서 내리기',
+    recoveredNotice: '화면이 멈춰 다시 불러왔습니다 · 듣던 곡을 이어서 틉니다',
+    themeGroupFlagship: '대표 테마',
+    themeGroupArt: '그림이 있는 테마',
+    themeGroupPlain: '색만 바꾸는 테마',
     shuffleOff: '셔플 끔',
     shuffleBag: '셔플 백',
     shuffleChaos: '완전 무작위',
@@ -238,6 +251,19 @@ const I18N = {
     play: 'Play',
     pause: 'Pause',
     next: 'Next',
+    pinLabel: 'Pin',
+    dockLabel: 'Dock',
+    dockFree: 'Floating',
+    reserveLabel: 'Reserve',
+    reserveFailed: 'Reserve failed',
+    bassLabel: 'Bass',
+    speedShort: 'Speed',
+    language: 'Language',
+    takeOffBoard: 'Take off the board',
+    recoveredNotice: 'The screen stopped and was loaded again · carrying on with the track',
+    themeGroupFlagship: 'Flagship',
+    themeGroupArt: 'Illustrated',
+    themeGroupPlain: 'Palette only',
     shuffleOff: 'Shuffle off',
     shuffleBag: 'Shuffle bag',
     shuffleChaos: 'Chaos',
@@ -443,6 +469,8 @@ const THEMES = {
   robot: { name: 'Robot', bg0: '#0b0e12', bg1: '#141a21', panel: 'rgba(24,31,39,.94)', panel2: 'rgba(15,20,26,.96)', text: '#d9f3e8', muted: '#7e948d', accent: '#39e6a3', accent2: '#ff8a3d', good: '#a7f26a', line: 'rgba(57,230,163,0.24)' },
 };
 const THEME_ORDER = [...Object.keys(THEMES), 'adaptive'];
+// The themes the gallery puts on its first shelf.
+const FLAGSHIP_THEMES = ['aurora', 'velvetkuro', 'bakery', 'moonlitfamiliar', 'sumiink', 'neonarcade', 'pixelquest', 'newsprint'];
 
 let player = null;
 let ready = false;
@@ -601,8 +629,36 @@ window.onYouTubeIframeAPIReady = async () => {
   });
 };
 
+// What was playing, kept where a reload of this page can find it again.
+const RESUME_KEY = 'deckResume';
+// read before the first tick below overwrites it
+let resumeNote = null;
+try { resumeNote = JSON.parse(sessionStorage.getItem(RESUME_KEY) || 'null'); } catch {}
+setInterval(() => {
+  try {
+    const playing = document.body.classList.contains('deck-playing');
+    sessionStorage.setItem(RESUME_KEY, JSON.stringify({ key: currentItem ? itemKey(currentItem) : '', playing, at: Date.now() }));
+  } catch {}
+}, 3000);
+
+// After the page was reloaded because it had died: carry on with the track
+// that was playing. Not after an ordinary start.
+async function resumeAfterRecovery() {
+  const note = resumeNote;
+  resumeNote = null;
+  let recovered = false;
+  try { recovered = await window.deckAPI?.recovered?.(); } catch {}
+  if (!recovered || !note || !note.playing || !note.key || Date.now() - note.at > 120000) return;
+  for (let i = 0; i < 20; i += 1) {
+    const item = buildActivePool().find((it) => itemKey(it) === note.key);
+    if (item) { playItem(item); setSubtitle(t('recoveredNotice'), { duration: 6000 }); return; }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+}
+
 function onPlayerReady() {
   ready = true;
+  resumeAfterRecovery();
   player.setVolume(state.playback.volume);
   applyPlaybackRate();
   setStatus('READY');
@@ -695,10 +751,10 @@ function onPlayerError(event) {
     if (state.playback.shuffleMode === 'off') sequentialIndex = Math.max(-1, sequentialIndex - 1);
   }
   const msg = code === 153
-    ? 'Error 153: YouTube embed 식별/출처 오류. 해당 항목은 건너뛴다.'
+    ? tx('유튜브가 이 영상의 출처 확인을 거부했습니다(오류 153). 다음 곡으로 넘어갑니다.', 'YouTube refused this embed (error 153). Moving on.')
     : code === 101 || code === 150
-      ? '임베드 재생이 막힌 영상. skip-list에 넣고 다음 곡으로 이동한다.'
-      : '재생할 수 없는 영상. skip-list에 넣고 다음 곡으로 이동한다.';
+      ? tx('덱 안에서 틀 수 없게 막힌 영상입니다. 다음 곡으로 넘어갑니다.', 'This video cannot be embedded. Moving on.')
+      : tx('재생할 수 없는 영상입니다. 다음 곡으로 넘어갑니다.', 'This video cannot be played. Moving on.');
   setSubtitle(msg);
   handlePlaybackErrorSkip();
 }
@@ -810,6 +866,8 @@ function applyLanguage() {
   if (els.reserveBtn) {
     els.reserveBtn.title = t('reserveSpaceTitle');
   }
+  updateDockButton();
+  if (els.reserveBtn && lastLockPayload && Object.keys(lastLockPayload).length) updateReserveButton(lastLockPayload);
   const menuMap = { toggleOnBoard: 'toggleOnBoard', rename: 'rename', refresh: 'refresh', delete: 'delete' };
   Object.entries(menuMap).forEach(([action, key]) => {
     const btn = els.contextMenu?.querySelector(`[data-menu="${action}"]`);
@@ -995,8 +1053,18 @@ function formatTime(seconds) {
   return `${m}:${String(sec).padStart(2, '0')}`;
 }
 
+// Status codes stay as they are in the code (other parts test for them); only
+// what the pill shows is put in the listener's language.
+const STATUS_KO = {
+  READY: '준비', PLAY: '재생 중', YT: '재생 중', PAUSE: '일시정지', PAUSED: '일시정지', LOAD: '불러오는 중', SKIP: '건너뜀', 'SKIP 18+': '19+ 건너뜀',
+  HALT: '멈춤', EMPTY: '비어 있음', 'ALL BAD': '재생 불가', SYNC: '맞추는 중', PENDING: '적용 대기', IMPORT: '가져오는 중',
+  ADDED: '추가됨', GROUP: '묶음', BLOCK: '막힘', THEME: '테마', WAIT: '기다리는 중', SLEEP: '취침', TIME: '시간', ALARM: '알람',
+  RETRY: '다시 시도', BROWSER: '브라우저', 'BAD ITEM': '잘못된 항목', BUFFER: '버퍼링', END: '끝', ERROR: '오류', AD: '광고',
+};
+const tx = (ko, en) => (lang() === 'en' ? en : ko);
 function setStatus(text) {
-  els.statusText.textContent = text;
+  els.statusText.textContent = lang() === 'ko' ? (STATUS_KO[text] || text) : text;
+  els.statusText.dataset.code = text;
   // The mascot animates only while something is playing, so the motion means
   // something rather than running all day regardless.
   document.body.classList.toggle('deck-playing', text === 'PLAY' || text === 'YT');
@@ -1228,9 +1296,9 @@ function renderOnBoard() {
     .map(getPlaylist)
     .filter((p) => p && p.type === 'playlist' && (!Array.isArray(p.tracks) || p.tracks.length === 0)).length;
   const baseCountText = importNeededCount > 0
-    ? `${totalTracks} tracks • ${importNeededCount} import needed`
-    : `${totalTracks} tracks`;
-  els.poolCount.textContent = onboardDirty ? `${baseCountText} • next` : baseCountText;
+    ? tx(`${totalTracks}곡 · ${importNeededCount}개 가져와야 함`, `${totalTracks} tracks • ${importNeededCount} import needed`)
+    : tx(`${totalTracks}곡`, `${totalTracks} tracks`);
+  els.poolCount.textContent = onboardDirty ? `${baseCountText} · ${tx('다음 곡부터', 'next')}` : baseCountText;
 
   const playlists = state.onBoard.map(getPlaylist).filter(Boolean);
   const signature = zoneSignature(playlists, true);
@@ -1282,14 +1350,15 @@ function createChip(playlist, opts = {}) {
   chip.dataset.source = opts.onboard ? 'onboard' : 'library';
   chip.title = playlist.url || playlist.name;
 
-  const quality = playlist.importPartial ? 'PARTIAL' : playlist.importComplete ? 'FULL' : '';
+  const quality = playlist.importPartial ? tx('일부만', 'partial') : '';
   const trackText = playlist.tracks?.length
-    ? `${playlist.tracks.length} tracks${quality ? ` • ${quality}` : ''}`
+    ? `${tx(`${playlist.tracks.length}곡`, `${playlist.tracks.length} tracks`)}${quality ? ` · ${quality}` : ''}`
     : playlist.type === 'video'
-      ? (playlist.volatile ? t('sessionOnly') : 'single video')
-      : playlist.importError ? 'import failed' : 'import needed';
+      ? (playlist.volatile ? t('sessionOnly') : tx('영상 1개', 'single video'))
+      : playlist.importError ? tx('가져오기 실패', 'import failed') : tx('가져와야 함', 'import needed');
 
-  const thumb = playlistThumb(playlist);
+  // hqdefault is 4:3 with black bars baked in; mqdefault is the same picture at 16:9 without them
+  const thumb = String(playlistThumb(playlist) || '').replace('/hqdefault.jpg', '/mqdefault.jpg');
   chip.innerHTML = `
     ${thumb ? `<div class="chip-thumb" style="background-image:url('${escapeAttr(thumb)}')"></div>` : '<div class="chip-thumb"></div>'}
     <div class="chip-body">
@@ -1301,8 +1370,8 @@ function createChip(playlist, opts = {}) {
   if (opts.onboard) {
     const x = document.createElement('div');
     x.className = 'chip-x';
-    x.textContent = 'X';
-    x.title = '온보드에서 내리기';
+    x.setAttribute('role', 'button');
+    x.title = t('takeOffBoard');
     x.addEventListener('click', (e) => {
       e.stopPropagation();
       removeFromOnBoard(playlist.id);
@@ -1383,7 +1452,7 @@ function markOnBoardChanged() {
   if (playbackHasLoadedItem()) {
     onboardDirty = true;
     setStatus('PENDING');
-    setSubtitle('ON BOARD 변경됨. 현재 곡이 끝나면 새 덱 큐를 적용한다. NEXT를 누르면 즉시 적용한다.');
+    setSubtitle(tx('온보드가 바뀌었습니다 · 지금 곡이 끝나면 적용되고, 다음 곡 버튼을 누르면 바로 적용됩니다', 'On board changed · applies when this track ends, or right away with Next'));
   } else {
     commitOnBoardChanges('instant');
   }
@@ -1698,12 +1767,13 @@ function updateControls() {
     const mode = state.settings.themeMode || 'aurora';
     const themeName = themeDisplayName(mode);
     const shortName = themeName.replace(/\s+/g, '').slice(0, 9);
-    els.themeBtn.innerHTML = `${iconSvg('theme')}<span class="theme-label"><span class="theme-short">Theme:${escapeHtml(shortName)}</span><span class="theme-full">${escapeHtml(themeName)}</span></span>`;
-    els.themeBtn.title = `Theme: ${themeName} — ${t('ctRightClickHint')}`;
+    els.themeBtn.innerHTML = `${iconSvg('theme')}<span class="theme-label"><span class="theme-short">${escapeHtml(shortName)}</span><span class="theme-full">${escapeHtml(themeName)}</span></span>`;
+    els.themeBtn.title = `${tx('테마', 'Theme')}: ${themeName} — ${t('ctRightClickHint')}`;
     els.themeBtn.classList.toggle('active', mode === 'adaptive');
   }
   if (els.pinBtn) {
-    els.pinBtn.innerHTML = `${iconSvg('pin')}<span>PIN</span>`;
+    els.pinBtn.innerHTML = `${iconSvg('pin')}<span>${escapeHtml(t('pinLabel'))}</span>`;
+    els.pinBtn.setAttribute('aria-pressed', String(pinEnabled));
     els.pinBtn.classList.toggle('active', pinEnabled);
   }
 }
@@ -1717,12 +1787,13 @@ function cycleTheme() {
   updateControls();
   saveState();
   setStatus(state.settings.themeMode === 'adaptive' ? 'ADAPT' : 'THEME');
-  setSubtitle(`Theme: ${themeDisplayName(state.settings.themeMode)}`);
+  setSubtitle(`${tx('테마', 'Theme')}: ${themeDisplayName(state.settings.themeMode)}`);
 }
 
 function applyStaticTheme(theme) {
   const root = document.documentElement;
   document.body.dataset.theme = state.settings.themeMode || 'aurora';
+  scheduleControlShapeSync();
   document.body.classList.toggle('light-theme', !!theme.light);
   root.style.setProperty('--bg0', theme.bg0);
   root.style.setProperty('--bg1', theme.bg1);
@@ -1933,10 +2004,22 @@ function themeGalleryFlow() {
       + '</button>';
   };
 
+  // Three shelves instead of one wall of forty-odd cards: the handful that
+  // show the deck at its best, the rest of the illustrated ones, and the
+  // themes that are a palette and nothing else.
+  const flagship = FLAGSHIP_THEMES.filter((k) => order.includes(k));
+  const rest = order.filter((k) => !flagship.includes(k));
+  const illustrated = (k) => k === 'adaptive' || !THEMES[k] || !!(THEMES[k].art || THEMES[k].mascot || THEMES[k].emblem);
+  const groups = [
+    { label: t('themeGroupFlagship'), keys: flagship },
+    { label: t('themeGroupArt'), keys: rest.filter(illustrated) },
+    { label: t('themeGroupPlain'), keys: rest.filter((k) => !illustrated(k)) },
+  ].filter((g) => g.keys.length);
+
   showModal(t('themeGallery'), [
     '<div class="settings-form theme-gallery-form">',
     '  <div class="field-copy tg-head"><strong>' + escapeHtml(order.length + ' ' + t('themeCountLabel')) + '</strong><span>' + escapeHtml(t('themeGalleryHint')) + '</span></div>',
-    '  <div class="theme-grid">' + order.map(card).join('') + '</div>',
+    '<div class="tg-shelves">' + groups.map((g) => '  <div class="tg-group">' + escapeHtml(g.label) + '<span>' + g.keys.length + '</span></div><div class="theme-grid">' + g.keys.map(card).join('') + '</div>').join('') + '</div>',
     '  <div class="form-actions settings-actions">',
     '    <button id="tgNext" class="mini-action" type="button">' + escapeHtml(t('themeNext')) + '</button>',
     '    <button id="tgCustom" class="mini-action" type="button">' + escapeHtml(t('themeCustomNew')) + '</button>',
@@ -1954,7 +2037,7 @@ function themeGalleryFlow() {
       applyThemeForCurrentItem(true);
       updateControls();
       saveState();
-      setSubtitle(`Theme: ${themeDisplayName(key)}`);
+      setSubtitle(`${tx('테마', 'Theme')}: ${themeDisplayName(key)}`);
       hideModal();
     });
   });
@@ -2175,7 +2258,7 @@ function customThemeFlow() {
     applyThemeForCurrentItem(true);
     updateControls();
     setStatus('THEME');
-    setSubtitle(`Theme: ${entry.name}`);
+    setSubtitle(`${tx('테마', 'Theme')}: ${entry.name}`);
   };
   $('#ctSave')?.addEventListener('click', () => commit(false));
   $('#ctSaveNew')?.addEventListener('click', () => commit(true));
@@ -2483,7 +2566,7 @@ function stepSpeed(delta) {
 function updateBassButton() {
   if (!els.bassBtn) return;
   const level = Number(state.playback.bassBoost || 0);
-  els.bassBtn.textContent = `BASS ${level}`;
+  els.bassBtn.textContent = `${t('bassLabel')} ${level}`;
   els.bassBtn.classList.toggle('active', level > 0);
   els.bassBtn.title = level > 0
     ? `Bass Boost ${level}/5 - 현재 YouTube IFrame 엔진에서는 실제 음질 변조가 제한됩니다`
@@ -2528,6 +2611,14 @@ function updateKnobPreview() {
 function progressKnobFlow() {
   showModal(t('controlSettings') || 'Control settings', `
     <div class="settings-form knob-form">
+      <section class="settings-field lang-field">
+        <div class="field-copy"><strong>${t('language')}</strong></div>
+        <div class="lang-choice">
+          <button type="button" class="mini-action ${lang() === 'ko' ? 'accent' : ''}" data-lang="ko">한국어</button>
+          <button type="button" class="mini-action ${lang() === 'en' ? 'accent' : ''}" data-lang="en">English</button>
+        </div>
+      </section>
+
       <section class="settings-field file-field">
         <div class="field-copy">
           <strong>${t('knobImage') || 'Handle image'}</strong>
@@ -2696,10 +2787,10 @@ async function playNext(forceStart = false, opts = {}) {
   if (!next) {
     const visibleCount = activeTrackCount(activeOnBoard);
     setStatus(visibleCount > 0 ? 'ALL BAD' : 'EMPTY');
-    setTrackTitleText('온보드 재생 풀이 비어 있음');
+    setTrackTitleText(tx('온보드에 틀 곡이 없습니다', 'Nothing on board to play'));
     setSubtitle(visibleCount > 0
-      ? '가져온 항목들이 전부 재생 불가로 건너뛰어졌다. NO-KEY 새로고침 또는 다른 칩을 선택해라.'
-      : '칩을 ON BOARD에 올려라. 플레이리스트 칩은 IMPORT가 성공해야 통합 셔플 큐에 들어간다.');
+      ? tx('가져온 곡이 모두 재생되지 않았습니다 · 곡 목록을 갱신하거나 다른 칩을 올려 보세요', 'Every imported track failed to play · refresh the list or try another chip')
+      : tx('칩을 온보드에 올려 주세요 · 플레이리스트는 곡 목록을 가져온 뒤에 재생됩니다', 'Put a chip on board · a playlist plays once its tracks are imported'));
     updatePlayButtonLabel(false);
     return;
   }
@@ -2736,20 +2827,30 @@ function playPrevious() {
 
 function composeTrackTitle(item) {
   if (!item) return '온보드에 플레이리스트 칩을 올려라';
-  const chipName = item.playlistName || 'Library';
-  const title = item.title || item.videoId || 'Untitled';
-  return `${chipName}: ${title}`;
+  return item.title || item.videoId || 'Untitled';
 }
 
 function setTrackTitleText(text) {
   const value = text || '';
   els.trackTitle.innerHTML = `<span>${escapeHtml(value)}</span>`;
   window.deckAPI?.setTrayTooltip?.(value);
+  els.trackTitle.title = value;
+  refreshTitleOverflow();
+}
+
+// Whether the title needs to scroll depends on the width it has, so this runs
+// again when the layout changes - not only when the title does. A column shows
+// the title on two lines instead and never scrolls it.
+let titleOverflowRaf = 0;
+function refreshTitleOverflow() {
+  if (!els.trackTitle) return;
+  cancelAnimationFrame(titleOverflowRaf);
   els.trackTitle.classList.remove('marquee');
-  window.requestAnimationFrame(() => {
+  titleOverflowRaf = window.requestAnimationFrame(() => {
     const span = els.trackTitle.querySelector('span');
     if (!span) return;
-    const overflow = span.scrollWidth > els.trackTitle.clientWidth + 8;
+    const wraps = document.body.classList.contains('is-dock-side') || document.body.classList.contains('is-rail');
+    const overflow = !wraps && span.scrollWidth > els.trackTitle.clientWidth + 8;
     els.trackTitle.classList.toggle('marquee', overflow);
     if (overflow) {
       const seconds = Math.min(42, Math.max(14, Math.round(span.scrollWidth / 42)));
@@ -2779,7 +2880,7 @@ function handlePlaybackErrorSkip() {
   autoSkipCount += 1;
   if (autoSkipCount > 12) {
     setStatus('HALT');
-    setSubtitle('연속으로 재생 불가 항목이 너무 많아 자동 넘김을 멈춤. IMPORT 새로고침 또는 다른 칩을 선택해라.');
+    setSubtitle(tx('재생되지 않는 곡이 계속 나와 자동 넘김을 멈췄습니다 · 인터넷 연결을 확인하거나 곡 목록을 갱신해 보세요', 'Too many tracks in a row failed, so skipping stopped · check the connection or refresh the list'));
     return;
   }
   window.setTimeout(() => playNext(false, { auto: true, skipHistory: true, errorSkip: true }), 750);
@@ -2794,7 +2895,7 @@ function playItem(item) {
   currentItem = item;
   els.previewFallback.classList.add('hidden');
   setTrackTitleText(composeTrackTitle(item));
-  setSubtitle(`${item.channel || ''}`.replace(/^ · /, ''), { sticky: true });
+  setSubtitle([item.channel, item.playlistName].filter(Boolean).join(' · '), { sticky: true });
   lastProgressSample = { time: 0, duration: item.duration || 0, sampledAt: performance.now(), state: YT.PlayerState.UNSTARTED };
   smoothProgress = { time: 0, duration: item.duration || 0, lastFrameAt: performance.now(), playing: false, rate: clampSpeed(state.playback.playbackRate || 1), correction: 0, correctionUntil: 0 };
   paintProgress(0, item.duration || 0);
@@ -2916,7 +3017,7 @@ async function importPlaylistTracksNoKey(id, opts = {}) {
     normalizePlaylistTrackBuckets(playlist);
     const preservedManualTracks = inferManualTracksFromLegacy(playlist);
     setStatus('IMPORT');
-    setSubtitle(`${playlist.name} 트랙 목록 가져오는 중...`);
+    setSubtitle(tx(`${playlist.name} · 곡 목록을 가져오는 중…`, `${playlist.name} · importing tracks…`));
     const result = await window.deckAPI?.importPlaylistNoKey?.(playlist.playlistId);
     const importedTracks = result?.tracks || [];
     if (!importedTracks.length) throw new Error('0 tracks imported');
@@ -2937,7 +3038,7 @@ async function importPlaylistTracksNoKey(id, opts = {}) {
     setStatus(onboardDirty ? 'PENDING' : 'READY');
     const quality = result.partial ? 'PARTIAL' : 'FULL';
     const manualNote = playlist.manualTracks.length ? ` + ${playlist.manualTracks.length} manual` : '';
-    setSubtitle(`${playlist.name}: ${sourceTracks.length} tracks imported${manualNote} (${quality}, no user API key)`);
+    setSubtitle(tx(`${playlist.name}: ${sourceTracks.length}곡을 가져왔습니다${manualNote}`, `${playlist.name}: ${sourceTracks.length} tracks imported${manualNote}`));
   } catch (err) {
     console.error(err);
     // Do not destroy manually added tracks when online refresh fails.
@@ -2947,7 +3048,7 @@ async function importPlaylistTracksNoKey(id, opts = {}) {
     render();
     setStatus('RAW');
     const manualNote = playlist.manualTracks?.length ? ` 수동 추가 ${playlist.manualTracks.length}곡은 유지됨.` : '';
-    setSubtitle(`${playlist.name}: IMPORT 실패. 기존 곡 목록은 보존됨.${manualNote}`);
+    setSubtitle(tx(`${playlist.name}: 곡 목록을 가져오지 못했습니다 · 기존 목록은 그대로 둡니다${manualNote}`, `${playlist.name}: import failed · the existing list is kept${manualNote}`));
     if (!opts.silentFail) setSubtitle(`${playlist.name}: ${lang() === 'en' ? 'track refresh failed; existing/manual tracks preserved' : '곡 목록 갱신 실패, 기존/수동 추가 곡은 유지됨'} (${err.message})`);
   }
 }
@@ -3939,6 +4040,7 @@ function markRestricted(videoId) {
 }
 
 let ytNoticeRetriedId = null;
+let ytCrashRetriedId = null;
 function isRestricted(item) {
   return Boolean(item && item.videoId && restrictedSet().has(item.videoId));
 }
@@ -4049,7 +4151,7 @@ function accountFlow() {
 function updateAccountButton() {
   if (!els.accountBtn) return;
   els.accountBtn.title = t('ytMyPlaylists');
-  els.accountBtn.innerHTML = '<span class="account-glyph" aria-hidden="true">☰</span>';
+  els.accountBtn.innerHTML = '<svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.2h16v2.2H4V6.2Zm0 4.7h16v2.2H4v-2.2Zm0 4.7h16v2.2H4v-2.2Z"/></svg>';
 }
 
 // Where a remote playlist stands against the library: already linked by id,
@@ -4306,6 +4408,20 @@ function handleYtEvent(payload) {
   // second "ended" for it used to be taken as the new track ending, and the
   // deck skipped a song whenever two in-deck tracks played back to back.
   if (payload.videoId && payload.videoId !== ytMode.videoId) return;
+  if (payload.type === 'crashed') {
+    // the view is gone; once per track, put the same track back up
+    const lost = ytMode.item;
+    stopYouTubeMode();
+    if (lost && ytCrashRetriedId !== lost.videoId) {
+      ytCrashRetriedId = lost.videoId;
+      setSubtitle(t('recoveredNotice'), { duration: 6000 });
+      playItem(lost);
+      return;
+    }
+    setStatus('SKIP');
+    handlePlaybackErrorSkip();
+    return;
+  }
   if (payload.type === 'blocked') {
     const blockedItem = ytMode.item;
     stopYouTubeMode();
@@ -4341,6 +4457,7 @@ function handleYtEvent(payload) {
         const heldItem = ytMode.item;
         if (heldItem && ytNoticeRetriedId !== heldItem.videoId) {
           ytNoticeRetriedId = heldItem.videoId;
+          window.deckAPI?.note?.('Held at 0:00 under the ad-block notice; loading the track again', { video: heldItem.videoId });
           stopYouTubeMode();
           window.deckAPI?.ytStop?.();
           playItem(heldItem);
@@ -4348,6 +4465,7 @@ function handleYtEvent(payload) {
         }
         stopYouTubeMode();
         setStatus('SKIP');
+        window.deckAPI?.note?.('Still held after the retry; skipped', { video: ytMode.item?.videoId });
         setSubtitle(t('ytAdNoticeSkip'), { duration: 9000 });
         handlePlaybackErrorSkip();
         return;
@@ -4444,6 +4562,16 @@ function wireEvents() {
   els.controlSettingsBtn?.addEventListener('click', progressKnobFlow);
   els.bassBtn?.addEventListener('click', cycleBassBoost);
   els.langBtn?.addEventListener('click', cycleLanguage);
+  document.addEventListener('click', (event) => {
+    const pick = event.target.closest?.('[data-lang]');
+    if (!pick || pick.dataset.lang === lang()) return;
+    state.settings.language = pick.dataset.lang === 'en' ? 'en' : 'ko';
+    applyLanguage();
+    updateClock();
+    render();
+    saveState();
+    progressKnobFlow();
+  });
   els.playBtn.addEventListener('click', playOrPause);
   els.nextBtn.addEventListener('click', () => playNext(false, { manual: true }));
   els.prevBtn.addEventListener('click', playPrevious);
@@ -4533,9 +4661,9 @@ function wireEvents() {
     if (typeof payload?.reserveSpaceEnabled === 'boolean' && !gracefulClosing) {
       state.settings.reserveSpace = payload.reserveSpaceEnabled;
     }
-    els.dockBtn.classList.toggle('active', mode !== 'free');
-    els.dockBtn.textContent = mode === 'bottom' ? 'DOCK B' : mode === 'top' ? 'DOCK T' : mode === 'right' ? 'DOCK R' : mode === 'left' ? 'DOCK L' : 'DOCK';
-    updateReserveButton(payload);
+    lastLockPayload = typeof payload === 'object' && payload ? payload : {};
+    updateDockButton();
+    updateReserveButton(lastLockPayload);
     updateLayoutClass();
   });
   window.deckAPI?.onDisplayChanged?.(() => updateLayoutClass());
@@ -4621,6 +4749,17 @@ async function autoImportOnBoardRawPlaylists() {
   }
 }
 
+let lastLockPayload = {};
+// The dock button says where the deck is. It is never drawn as "on": only
+// real switches (pin, reserve) carry the filled state.
+function updateDockButton() {
+  if (!els.dockBtn) return;
+  const mode = document.body.dataset.edge || 'bottom';
+  const arrow = { bottom: '↓', top: '↑', left: '←', right: '→' }[mode];
+  els.dockBtn.classList.remove('active');
+  els.dockBtn.textContent = arrow ? `${t('dockLabel')} ${arrow}` : t('dockFree');
+}
+
 function updateReserveButton(payload = {}) {
   if (!els.reserveBtn) return;
   const enabled = Boolean(payload.enabled ?? state.settings.reserveSpace);
@@ -4634,7 +4773,8 @@ function updateReserveButton(payload = {}) {
   // waiting on the shell; neither used to read anything but FAIL.
   const refused = failed && payload.appBarStatus && payload.appBarStatus.action === 'register' && payload.appBarStatus.ok === false;
   els.reserveBtn.classList.toggle('warn', Boolean(refused));
-  els.reserveBtn.textContent = !enabled ? 'SPACE OFF' : registered ? 'SPACE ON' : refused ? 'SPACE FAIL' : 'SPACE';
+  els.reserveBtn.textContent = refused ? t('reserveFailed') : t('reserveLabel');
+  els.reserveBtn.setAttribute('aria-pressed', String(enabled));
   els.reserveBtn.title = !enabled
     ? (lang() === 'en' ? 'Reserve space is off. The deck will float above other windows.' : '공간 예약이 꺼져 있어 덱이 다른 창 위에 떠 있습니다.')
     : registered
@@ -4717,6 +4857,27 @@ function wireChipDrag() {
   window.deckAPI.onChip?.((payload) => { if (payload && payload.phase === 'end') unfold(); });
 }
 
+// Every control in the control row takes the corner radius the theme gave its
+// transport buttons, so a theme has one shape language instead of three.
+let controlShapeRaf = 0;
+function scheduleControlShapeSync() {
+  if (controlShapeRaf) cancelAnimationFrame(controlShapeRaf);
+  controlShapeRaf = requestAnimationFrame(() => {
+    controlShapeRaf = requestAnimationFrame(() => {
+      controlShapeRaf = 0;
+      const ref = els.prevBtn;
+      if (!ref) return;
+      delete document.body.dataset.ctlShape;
+      const cs = getComputedStyle(ref);
+      const r = parseFloat(cs.borderTopLeftRadius) || 0;
+      const h = ref.getBoundingClientRect().height || 0;
+      const round = cs.borderTopLeftRadius.includes('%') ? parseFloat(cs.borderTopLeftRadius) >= 40 : (h > 0 && r >= h / 2 - 1);
+      document.body.style.setProperty('--ctl-r', round ? '999px' : r + 'px');
+      document.body.dataset.ctlShape = round ? 'round' : 'square';
+    });
+  });
+}
+
 function updateLayoutClass() {
   const w = window.innerWidth;
   const h = window.innerHeight;
@@ -4725,6 +4886,8 @@ function updateLayoutClass() {
   document.body.classList.toggle('is-slim', h >= 104 && h < 164);
   document.body.classList.toggle('is-low', h < 200);
   document.body.classList.toggle('is-narrow', w < 760);
+  document.body.classList.toggle('is-tall', h >= 340);
+  refreshTitleOverflow();
   // A side dock an eighth of the screen wide: one column of everything.
   document.body.classList.toggle('is-rail', w < 250);
   document.body.classList.toggle('is-rail-thin', w < 130);

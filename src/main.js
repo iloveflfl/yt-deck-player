@@ -93,11 +93,21 @@ let adHandlingEnabled = true;
 // rest of the session runs ads at 1x (still muted, still auto-skipped).
 const AD_DRIVE_RATE = 2;
 let adDriveRate = AD_DRIVE_RATE;
+// YTDECK_SNAP=1 is the screenshot harness (tools/snap.js): a second, silent
+// instance with its own profile that floats, reserves nothing and writes none
+// of the user's files, so it can run beside the deck the user has open.
+const SNAP_MODE = !!process.env.YTDECK_SNAP;
+if (SNAP_MODE) {
+  try { app.setPath('userData', path.join(app.getPath('temp'), 'ytdeck-snap-profile')); } catch {}
+}
 // YTDECK_MUTE=1 keeps every webContents silent, for test runs.
-const TEST_MUTE = !!process.env.YTDECK_MUTE;
+const TEST_MUTE = !!process.env.YTDECK_MUTE || SNAP_MODE;
 if (TEST_MUTE) app.on('web-contents-created', (_e, wc) => { try { wc.setAudioMuted(true); } catch {} });
 let adBlockCount = 0;
 let adSkipCount = 0;
+let adLogStart = 0;
+let adLogSkips = 0;
+let adNoticeLogged = false;
 let adFilterInstalled = false;
 
 // onBeforeRequest replaces its listener rather than stacking, so the handler is
@@ -159,7 +169,7 @@ function trimAppBarLog() {
 
 function appendAppBarLog(message, details = null) {
   const line = `[${new Date().toISOString()}] ${message}${details ? ` ${typeof details === 'string' ? details : JSON.stringify(details)}` : ''}\n`;
-  try { fs.appendFileSync(appBarLogPath(), line, 'utf8'); } catch {}
+  if (!SNAP_MODE) { try { fs.appendFileSync(appBarLogPath(), line, 'utf8'); } catch {} }
   console.warn(line.trim());
 }
 
@@ -1099,6 +1109,9 @@ function openDropOverlay(entry) {
 let dropOverlayRestTimer = null;
 let curtainBusy = false;
 let curtainHold = null;
+// how long the other windows get to repaint at their new sizes before the
+// still lifts
+const CURTAIN_SETTLE_MS = 180;
 function warmDropOverlays(payload) {
   if (chipDrag) return;
   clearTimeout(dropOverlayRestTimer);
@@ -1419,7 +1432,7 @@ async function endChipDrag(cancel) {
       }
       sendDockMode();
       // the other windows repaint at their new sizes before the still lifts
-      if (raised) await new Promise((resolve) => setTimeout(resolve, 240));
+      if (raised) await new Promise((resolve) => setTimeout(resolve, CURTAIN_SETTLE_MS));
     } finally {
       await lowerCurtain(raised ? 300 : 0);
       clearInterval(curtainHold);
@@ -1566,7 +1579,10 @@ async function raiseStripCover(entry, strip, image) {
 
 async function lowerStripCover(ms) {
   const cover = stripCover;
-  if (!cover || !cover.up || cover.win.isDestroyed()) return;
+  if (!cover || cover.win.isDestroyed()) return;
+  // taken down early (the shell pushed it): it is clear by now, but still
+  // standing where it was pushed to
+  if (!cover.up) { try { cover.win.setBounds(cover.home); } catch {} return; }
   cover.up = false;
   cover.armed = false;
   await overlayRun(cover, 'uncover(' + Math.max(0, ms) + ')');
@@ -1614,6 +1630,44 @@ async function raiseCurtain(displayIds, strip) {
   return done.some(Boolean);
 }
 
+// Run a change of reservation behind the curtain. work(raise) does the change
+// and calls raise(stripMode) at the last moment before the desktop is about
+// to be rearranged (stripMode: the edge a strip is being taken on, or null).
+async function behindCurtain(work) {
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const hadStrip = Boolean(appBarRegistered || appBarProcess);
+  const usable = process.platform === 'win32' && !SNAP_MODE && !chipDrag && !curtainBusy
+    && mainWindow && !mainWindow.isDestroyed() && (hadStrip || reserveSpaceEnabled);
+  if (!usable) return work(async () => {});
+  const oldId = screen.getDisplayMatching(mainWindow.getBounds()).id;
+  ensureDropOverlays();
+  curtainBusy = true;
+  let raised = false;
+  let called = false;
+  const raise = async (stripMode) => {
+    if (called || !mainWindow || mainWindow.isDestroyed()) return;
+    called = true;
+    await Promise.race([Promise.all([...dropOverlays.values()].map((entry) => entry.ready)), sleep(1500)]);
+    const now = mainWindow.getBounds();
+    const display = screen.getDisplayMatching(now);
+    const ids = new Set([display.id]);
+    if (hadStrip) ids.add(oldId);
+    raised = await raiseCurtain([...ids], stripMode ? { displayId: display.id, mode: stripMode, rect: now } : null);
+  };
+  try {
+    const out = await work(raise);
+    if (raised) await sleep(CURTAIN_SETTLE_MS);
+    return out;
+  } finally {
+    await lowerCurtain(raised ? 300 : 0);
+    clearInterval(curtainHold);
+    curtainBusy = false;
+    if (!chipDrag) for (const entry of dropOverlays.values()) parkDropOverlay(entry);
+    if (stripCover && !stripCover.up && !stripCover.win.isDestroyed()) { try { stripCover.win.setBounds(stripCover.home); } catch {} }
+    releaseDropOverlaysLater();
+  }
+}
+
 async function lowerCurtain(ms) {
   const jobs = [];
   for (const entry of dropOverlays.values()) jobs.push(overlayRun(entry, 'thaw(' + Math.max(0, ms) + ')'));
@@ -1628,6 +1682,7 @@ function dockMemoryPath() {
 }
 
 function writeDockMemory() {
+  if (SNAP_MODE) return;
   try {
     fs.writeFileSync(dockMemoryPath(), JSON.stringify({ mode: dockMode, displayId: dockTargetDisplayId, free: lastFreeBounds }));
   } catch {}
@@ -1654,7 +1709,18 @@ async function applyDockMode(mode, preferCursor = false) {
   dockMode = mode;
   applyingDockBounds = true;
   manualResizeSinceDock = false;
-  await positionWindowForDock(dockMode, preferCursor);
+  await behindCurtain(async (raise) => {
+    if (dockMode === 'free' || !reserveSpaceEnabled) {
+      if (appBarRegistered || appBarProcess) {
+        await raise(null);
+        await unregisterAppBarAndWait(2500);
+        appBarRegistered = false;
+      }
+      await positionWindowForDock(dockMode, preferCursor);
+    } else {
+      await positionWindowForDock(dockMode, preferCursor, () => raise(dockMode));
+    }
+  });
   setTimeout(() => { applyingDockBounds = false; }, 450);
   sendDockMode();
   writeDockMemory();
@@ -1670,20 +1736,45 @@ async function cycleDockMode() {
   return applyDockMode(order[(idx + 1) % order.length], true);
 }
 
+function workAreaOf(displayId) {
+  const d = screen.getAllDisplays().find((x) => x.id === displayId);
+  return d ? d.workArea : null;
+}
+
+async function waitForWorkAreaChange(displayId, before, timeoutMs) {
+  const until = Date.now() + timeoutMs;
+  while (Date.now() < until) {
+    const now = workAreaOf(displayId);
+    if (!now || now.x !== before.x || now.y !== before.y || now.width !== before.width || now.height !== before.height) return true;
+    await new Promise((resolve) => setTimeout(resolve, 16));
+  }
+  return false;
+}
+
 async function setReserveSpaceEnabled(value) {
   reserveSpaceEnabled = Boolean(value);
   if (!reserveSpaceEnabled) {
     // Wait for the shell to hand the strip back before repositioning, so the
     // deck is not laid out against a work area that is still shrinking.
-    await unregisterAppBarAndWait(2000);
-    if (dockMode !== 'free' && mainWindow && !mainWindow.isDestroyed()) {
-      applyingDockBounds = true;
-      applyWindowBounds(deckBoundsForDisplay(getBestDisplay(false), dockMode));
-      setTimeout(() => { applyingDockBounds = false; }, 250);
-    }
+    await behindCurtain(async (raise) => {
+      const hadStrip = Boolean(appBarRegistered || appBarProcess);
+      if (hadStrip) await raise(null);
+      const displayId = mainWindow && !mainWindow.isDestroyed() ? screen.getDisplayMatching(mainWindow.getBounds()).id : null;
+      const before = displayId === null ? null : workAreaOf(displayId);
+      await unregisterAppBarAndWait(2000);
+      // The helper reports the strip removed a little before Electron sees the
+      // work area grow back; laid out too early, the deck stays a strip's
+      // width in from the edge.
+      if (hadStrip && before) await waitForWorkAreaChange(displayId, before, 1200);
+      if (dockMode !== 'free' && mainWindow && !mainWindow.isDestroyed()) {
+        applyingDockBounds = true;
+        applyWindowBounds(deckBoundsForDisplay(getBestDisplay(false), dockMode));
+        setTimeout(() => { applyingDockBounds = false; }, 250);
+      }
+    });
   } else if (dockMode !== 'free') {
     applyingDockBounds = true;
-    await positionWindowForDock(dockMode);
+    await behindCurtain((raise) => positionWindowForDock(dockMode, false, () => raise(dockMode)));
     setTimeout(() => { applyingDockBounds = false; }, 250);
   }
   sendDockMode();
@@ -1776,6 +1867,7 @@ function readPersistentStateFile() {
 }
 
 function writePersistentStateFile(data) {
+  if (SNAP_MODE) return documentsStorePath().file;
   const { dir, file } = documentsStorePath();
   fs.mkdirSync(dir, { recursive: true });
   const tmp = `${file}.tmp`;
@@ -1822,6 +1914,30 @@ function createTray() {
     console.warn('Tray init failed:', err.message || err);
   }
 }
+
+let deckRecoveredAt = 0;
+const deckRecoveries = [];
+function recoverDeckPage(reason) {
+  if (!mainWindow || mainWindow.isDestroyed() || reason === 'clean-exit') return;
+  const now = Date.now();
+  while (deckRecoveries.length && now - deckRecoveries[0] > 5 * 60 * 1000) deckRecoveries.shift();
+  appendAppBarLog('Deck page went down', { reason, recentRecoveries: deckRecoveries.length });
+  // three in five minutes is not bad luck; reloading again would only loop
+  if (deckRecoveries.length >= 3) return;
+  deckRecoveries.push(now);
+  destroyYtView();
+  deckRecoveredAt = now;
+  setTimeout(() => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    try { mainWindow.webContents.reload(); } catch {}
+  }, 400);
+}
+
+ipcMain.handle('deck:recovered', () => {
+  const fresh = deckRecoveredAt && Date.now() - deckRecoveredAt < 60000;
+  deckRecoveredAt = 0;
+  return Boolean(fresh);
+});
 
 async function createWindow() {
   const bounds = getDeckBounds();
@@ -1891,6 +2007,17 @@ async function createWindow() {
     });
   });
 
+  // A page that dies takes the music with it and nothing used to bring it
+  // back. Load it again; the page itself remembers what it was playing.
+  mainWindow.webContents.on('render-process-gone', (_event, details) => recoverDeckPage(details && details.reason));
+  let hungTimer = null;
+  mainWindow.on('unresponsive', () => {
+    appendAppBarLog('Deck page stopped responding');
+    clearTimeout(hungTimer);
+    hungTimer = setTimeout(() => recoverDeckPage('unresponsive'), 20000);
+  });
+  mainWindow.on('responsive', () => { clearTimeout(hungTimer); hungTimer = null; });
+
   mainWindow.on('closed', () => {
     destroyDropOverlays();
     destroyYtView();
@@ -1919,14 +2046,14 @@ app.whenReady().then(async () => {
   app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
   trimAppBarLog();
   removeLegacyAccountArtifacts();
-  removeStaleAppBarFromPreviousRun();
-  reserveSpaceEnabled = readPersistedReserveSpace();
-  readDockMemory();
+  if (!SNAP_MODE) removeStaleAppBarFromPreviousRun();
+  reserveSpaceEnabled = SNAP_MODE ? false : readPersistedReserveSpace();
+  if (SNAP_MODE) dockMode = 'free'; else readDockMemory();
   adHandlingEnabled = readPersistedFlag('blockAds', true);
   installAdFilter();
   appendAppBarLog('Startup preferences', { reserveSpaceEnabled, adHandlingEnabled });
   await createWindow();
-  createTray();
+  if (!SNAP_MODE) createTray();
 
   globalShortcut.register('CommandOrControl+Alt+D', () => {
     if (mainWindow) mainWindow.webContents.toggleDevTools();
@@ -2840,6 +2967,20 @@ function ensureYtView() {
       // The first progress report means the page is past its build-up and the
       // skin has been drawn, so there is finally something worth showing.
       if (ytViewDressed && (payload.type === 'progress' || payload.type === 'blocked')) revealYtView();
+      // One line per ad in the log, so "did ads ever show, and how long" can be
+      // answered from the file instead of from memory.
+      if (payload.type === 'progress') {
+        const now = Date.now();
+        if (payload.ad && !adLogStart) { adLogStart = now; adLogSkips = adSkipCount; }
+        else if (!payload.ad && adLogStart) {
+          appendAppBarLog('Ad passed', { seconds: Math.round((now - adLogStart) / 100) / 10, rate: adDriveRate, pressedSkip: adSkipCount - adLogSkips, video: ytVideoIdOf(ytView.webContents.getURL()) });
+          adLogStart = 0;
+        }
+        if (payload.adNotice && !adNoticeLogged) {
+          adNoticeLogged = true;
+          appendAppBarLog('Ad-block notice shown by YouTube', { video: ytVideoIdOf(ytView.webContents.getURL()), rate: adDriveRate, time: Math.round(payload.time || 0) });
+        } else if (!payload.adNotice) adNoticeLogged = false;
+      }
       if (payload.type === 'progress' && payload.adNotice && adDriveRate > 1) {
         adDriveRate = 1;
         appendAppBarLog('Ad notice seen; ads run at 1x for the rest of this session');
@@ -2894,6 +3035,16 @@ function ensureYtView() {
   };
   ytView.webContents.on('dom-ready', dress);
   ytView.webContents.on('did-finish-load', dress);
+  // The watch page's process can die on its own (out of memory, a GPU reset).
+  // Tell the deck, which loads the track again instead of sitting silent.
+  ytView.webContents.on('render-process-gone', (_event, details) => {
+    const reason = details && details.reason;
+    if (reason === 'clean-exit') return;
+    const videoId = ytWantedVideoId;
+    appendAppBarLog('In-deck view went down', { reason, video: videoId });
+    destroyYtView();
+    if (videoId && mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('yt-view-event', { type: 'crashed', videoId });
+  });
   // The deck owns the queue. Left alone, the watch page follows its own autoplay
   // at the end of a track and starts playing whatever YouTube recommends - with
   // the deck still showing the finished track and its own queue untouched. That
@@ -3020,6 +3171,11 @@ ipcMain.handle('yt:setAdHandling', (_event, enabled) => {
 });
 
 ipcMain.handle('yt:adStats', () => ({ enabled: adHandlingEnabled, blocked: adBlockCount, skipped: adSkipCount }));
+
+// The page's own notes for the log (ad-notice retries and skips).
+ipcMain.on('deck:note', (event, message, details) => {
+  if (typeof message === 'string') appendAppBarLog(message.slice(0, 120), details && typeof details === 'object' ? details : null);
+});
 
 ipcMain.handle('yt:stop', () => {
   ytWantedVideoId = null;

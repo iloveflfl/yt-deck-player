@@ -3777,3 +3777,108 @@ body.is-rail-thin .zone-head { font-size: 7.5px; letter-spacing: 0; }
 body.is-rail-thin #accountBtn { order: 2; }
 body.is-rail-thin #pinBtn { order: 3; }
 body.is-rail-thin #dockBtn { order: 4; grid-column: span 2; }
+
+/* ==========================================================================
+ * 3.17 design pass
+ *   - the track is the headline; the wall clock is a quiet companion
+ *   - one corner radius for every control in the control row (taken from the
+ *     theme's own transport buttons by syncControlShape() in renderer.js)
+ *   - filled = switched on, and only that
+ *   - Hangul is not letter-spaced
+ *   - chips show their picture; the board's "take off" mark appears on hover
+ * ========================================================================== */
+.track-title { font-size: clamp(14px, 1.5vw, 24px); }
+.big-clock { font-size: clamp(13px, 1.25vw, 18px); font-weight: 800; opacity: .88; }
+body.is-narrow .big-clock { font-size: 13px; }
+body.is-narrow .track-title { font-size: 15px; }
+body.is-rail .track-title { font-size: 12px; }
+
+body[data-ctl-shape] .control-row .deck-btn:not(.primary),
+body[data-ctl-shape] .control-row .mode-btn,
+body[data-ctl-shape] .control-row .speed-stepper,
+body[data-ctl-shape] .control-row .vol-box,
+body[data-ctl-shape] .control-row .opacity-box,
+body[data-ctl-shape] .control-row .gear-btn { border-radius: var(--ctl-r, 12px) !important; }
+body[data-ctl-shape] .control-row .step-btn { border-radius: min(var(--ctl-r, 12px), 8px) !important; }
+
+/* the language switch moved into the settings dialog */
+.top-actions #langBtn { display: none !important; }
+.lang-choice { display: flex; gap: 6px; }
+body.is-dock-side:not(.is-rail) #accountBtn { grid-column: span 2; }
+body.is-dock-side:not(.is-rail) #pinBtn     { grid-column: span 4; }
+body.is-dock-side:not(.is-rail) #dockBtn    { grid-column: span 4; }
+body.is-dock-side:not(.is-rail) #reserveBtn { grid-column: span 5; }
+body.is-rail:not(.is-rail-thin) #statusText { grid-column: span 12; }
+body.is-rail:not(.is-rail-thin) #accountBtn { grid-column: span 3; }
+body.is-rail:not(.is-rail-thin) #pinBtn     { grid-column: span 4; }
+body.is-rail:not(.is-rail-thin) #dockBtn    { grid-column: span 5; }
+body.is-rail:not(.is-rail-thin) #reserveBtn { grid-column: span 12; }
+.top-actions .control-icon { width: 13px; height: 13px; fill: currentColor; }
+
+/* one typeface along the top strip */
+.deck-topline .brand, .deck-topline .status-pill, .deck-topline .tiny-btn, .deck-topline .clock-pill { font-family: inherit; }
+
+html[lang="ko"] .zone-head > span,
+html[lang="ko"] .mode-btn,
+html[lang="ko"] .top-actions > .tiny-btn { letter-spacing: 0; }
+
+/* chips: the picture reads. In a column the chip is tall and the text sits on
+   a foot of shade; in a bar the chip is a short strip, so the shade runs from
+   the text side to the picture side instead. */
+.chip-thumb { opacity: .92; }
+.chip-thumb::after {
+  background: linear-gradient(90deg, color-mix(in srgb, var(--bg0, #07090f) 86%, transparent) 0%, color-mix(in srgb, var(--bg0, #07090f) 62%, transparent) 46%, transparent 88%);
+}
+body.light-theme .chip-thumb::after {
+  background: linear-gradient(90deg, rgba(255,255,255,.92) 0%, rgba(255,255,255,.72) 46%, rgba(255,255,255,0) 88%);
+}
+body.is-dock-side .chip-thumb::after, body.is-tall .chip-thumb::after {
+  background: linear-gradient(180deg, transparent 0%, transparent 34%, color-mix(in srgb, var(--bg0, #07090f) 78%, transparent) 100%);
+}
+body.light-theme.is-dock-side .chip-thumb::after, body.light-theme.is-tall .chip-thumb::after {
+  background: linear-gradient(180deg, transparent 0%, transparent 30%, color-mix(in srgb, var(--bg0, #fff) 86%, transparent) 100%);
+}
+body.is-dock-side .chip-body, body.is-tall .chip-body { justify-content: flex-end; }
+
+/* one clock at a time: where the big clock shows, the top strip keeps its
+   pill only while a timer or alarm is running */
+body:not(.is-dock-side):not(.is-low):not(.is-mini) .clock-pill:not(.timer-active):not(.alarm-afterglow) { display: none; }
+
+.chip-x {
+  opacity: 0; font-size: 0; width: 18px; height: 18px;
+  background: color-mix(in srgb, var(--bg0, #07090f) 70%, transparent);
+  transition: opacity 120ms ease, background 120ms ease;
+}
+.chip-x::before, .chip-x::after {
+  content: ""; grid-area: 1 / 1; width: 9px; height: 1.6px; border-radius: 1px; background: currentColor;
+}
+.chip-x::before { transform: rotate(45deg); }
+.chip-x::after { transform: rotate(-45deg); }
+.chip:hover .chip-x, .chip:focus-within .chip-x { opacity: .92; }
+.chip-x:hover { background: color-mix(in srgb, var(--danger, #ff7187) 70%, transparent); color: #fff; }
+
+/* quieter scrollbars */
+.chip-row::-webkit-scrollbar { width: 6px; height: 5px; }
+.chip-row::-webkit-scrollbar-thumb,
+body.light-theme .chip-row::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text, #fff) 22%, transparent); border-radius: 999px;
+}
+.chip-row::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--accent) 60%, transparent); }
+.chip-row::-webkit-scrollbar-track { background: transparent; }
+
+/* theme gallery shelves */
+.tg-group { display: flex; align-items: baseline; gap: 8px; margin: 12px 2px 6px; font-size: 12px; font-weight: 800; color: var(--text); }
+.tg-group:first-of-type { margin-top: 2px; }
+.tg-group span { font-size: 10px; font-weight: 700; color: var(--muted); }
+.tg-shelves { max-height: 56vh; overflow: auto; padding-right: 2px; }
+.tg-shelves .theme-grid { max-height: none; overflow: visible; }
+.tg-shelves::-webkit-scrollbar { width: 6px; }
+.tg-shelves::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--text, #fff) 22%, transparent); border-radius: 999px; }
+.tg-shelves::-webkit-scrollbar-track { background: transparent; }
+
+/* a column has the height to spare: the title takes two lines and stays put */
+body.is-dock-side:not(.is-rail) .track-title {
+  white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  line-height: 1.22; word-break: keep-all; overflow-wrap: anywhere;
+}
+body.is-dock-side:not(.is-rail) .track-title span { display: inline; max-width: none; overflow: visible; }

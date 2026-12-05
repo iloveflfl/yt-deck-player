@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld('deckAPI', {
   ytPlay: (videoId) => ipcRenderer.invoke('yt:play', videoId),
   ytCommand: (command, value) => ipcRenderer.invoke('yt:command', command, value),
   ytStop: () => ipcRenderer.invoke('yt:stop'),
+  recovered: () => ipcRenderer.invoke('deck:recovered'),
+  note: (message, details) => ipcRenderer.send('deck:note', message, details),
   ytSetBounds: (rect) => ipcRenderer.invoke('yt:setBounds', rect),
   ytSetViewVisible: (visible) => ipcRenderer.invoke('yt:setViewVisible', visible),
   ytSetAdHandling: (enabled) => ipcRenderer.invoke('yt:setAdHandling', enabled),

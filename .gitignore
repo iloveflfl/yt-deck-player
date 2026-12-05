@@ -6,3 +6,4 @@ npm-debug.log*
 *.bak
 *.bak2
 *.bak3
+snapshots/

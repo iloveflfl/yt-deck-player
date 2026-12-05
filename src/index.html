@@ -10,17 +10,17 @@
 <body>
   <div id="app" class="deck-shell">
     <div class="deck-topline" data-drag-zone>
-      <div class="brand"><span class="brand-dot"></span> YT Deck Player <span class="version-pill">v3.16</span><button id="themeBtn" class="tiny-btn theme-chip" title="테마 순환"><span class="theme-ico" aria-hidden="true">◐</span><span>Theme:Aurora</span></button></div>
+      <div class="brand"><span class="brand-dot"></span> YT Deck Player <span class="version-pill">v3.17</span><button id="themeBtn" class="tiny-btn theme-chip" title="테마 순환"><span class="theme-ico" aria-hidden="true">◐</span><span>Theme:Aurora</span></button></div>
       <div class="top-actions">
         <span id="deckClock" class="clock-pill" title="현재 시각">--:--</span>
         <span id="statusText" class="status-pill">READY</span>
-        <button id="accountBtn" class="tiny-btn account-chip" title="내 재생목록 가져오기">☰</button>
+        <button id="accountBtn" class="tiny-btn account-chip" title="내 재생목록 가져오기"><svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v2H4zm0 5h16v2H4zm0 5h16v2H4z"/></svg></button>
         <button id="langBtn" class="tiny-btn" title="언어 전환">한/EN</button>
         <button id="dockBtn" class="tiny-btn" title="독 위치 전환">DOCK</button>
         <button id="reserveBtn" class="tiny-btn active" title="다른 창이 YT Deck 영역을 침범하지 않게 작업영역을 예약">SPACE</button>
         <button id="pinBtn" class="tiny-btn active" title="항상 위 토글">PIN</button>
-        <button id="minBtn" class="tiny-btn" title="최소화">MIN</button>
-        <button id="closeBtn" class="tiny-btn danger" title="닫기">X</button>
+        <button id="minBtn" class="tiny-btn" title="최소화" aria-label="최소화">&#x2013;</button>
+        <button id="closeBtn" class="tiny-btn danger" title="닫기" aria-label="닫기">&#x2715;</button>
       </div>
     </div>
 
@@ -63,7 +63,7 @@
           <button id="loopBtn" class="mode-btn active icon-mode">LOOP</button>
           <button id="bassBtn" class="mode-btn bass-btn" title="Bass Boost: IFrame 재생 엔진에서는 실제 DSP가 제한됩니다">BASS 0</button>
           <div class="speed-stepper" title="배속 조정">
-            <span>SPD</span>
+            <span data-i18n="speedShort">SPD</span>
             <button id="speedDownBtn" class="step-btn icon-step" title="배속 낮추기"></button>
             <strong id="speedLabel">1x</strong>
             <button id="speedUpBtn" class="step-btn icon-step" title="배속 높이기"></button>
