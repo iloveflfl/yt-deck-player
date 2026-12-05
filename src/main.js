@@ -1,4 +1,4 @@
-const { app, BrowserWindow, WebContentsView, ipcMain, screen, globalShortcut, session, shell, Tray, Menu, nativeImage } = require('electron');
+const { app, BrowserWindow, WebContentsView, ipcMain, screen, globalShortcut, session, shell, Tray, Menu, nativeImage, desktopCapturer } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -227,6 +227,34 @@ const MIME = {
 // onto the neighbouring display instead of hugging the edge.
 const MIN_WINDOW_WIDTH = 360;
 const MIN_WINDOW_HEIGHT = 56;
+// A side dock may be narrowed by hand well below the floating deck's minimum;
+// under 250px it switches to the rail layout.
+const MIN_RAIL_WIDTH = 72;
+
+// How thick a docked bar is: a seventh of the display, but never less than the
+// layouts were drawn for (228 high along the top or bottom, 360 wide down a
+// side).
+function dockThickness(area, mode) {
+  if (mode === 'left' || mode === 'right') return Math.max(MIN_WINDOW_WIDTH, Math.round(area.width / 7));
+  return Math.max(228, Math.round(area.height / 7));
+}
+
+function minSizeForMode(mode) {
+  return mode === 'left' || mode === 'right' ? [MIN_RAIL_WIDTH, MIN_WINDOW_HEIGHT] : [MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT];
+}
+
+function applyMinSizeForMode(mode) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const [w, h] = minSizeForMode(mode);
+  try { mainWindow.setMinimumSize(w, h); } catch {}
+}
+
+// The rectangle a dock slot occupies. With SPACE on, the slot is measured from
+// the whole monitor, exactly as registration does - the work area already has
+// the deck's own strip taken out of it.
+function dockSlotRect(display, mode) {
+  return deckBoundsForDisplay(display, mode, reserveSpaceEnabled && process.platform === 'win32');
+}
 
 function deckBoundsForDisplay(display, mode = 'bottom', useMonitorBounds = false) {
   // Normal floating/dock placement uses workArea. AppBar registration MUST use
@@ -235,14 +263,15 @@ function deckBoundsForDisplay(display, mode = 'bottom', useMonitorBounds = false
   // shrunken area, and the deck appears to hop upward/sideways in a loop.
   const area = useMonitorBounds ? display.bounds : display.workArea;
   if (mode === 'right') {
-    const width = Math.max(MIN_WINDOW_WIDTH, Math.round(area.width / 7));
+    const width = dockThickness(area, mode);
     return { x: area.x + area.width - width, y: area.y, width, height: area.height };
   }
   if (mode === 'left') {
-    const width = Math.max(MIN_WINDOW_WIDTH, Math.round(area.width / 7));
+    const width = dockThickness(area, mode);
     return { x: area.x, y: area.y, width, height: area.height };
   }
-  const height = Math.max(228, Math.round(area.height / 7));
+  const height = dockThickness(area, mode);
+  if (mode === 'top') return { x: area.x, y: area.y, width: area.width, height };
   return { x: area.x, y: area.y + area.height - height, width: area.width, height };
 }
 
@@ -254,7 +283,7 @@ function deckBoundsForDisplay(display, mode = 'bottom', useMonitorBounds = false
 // be preserved.
 function anchorDockRectToDisplay(rect, display) {
   const area = display.bounds;
-  const width = Math.min(Math.max(Math.round(rect.width), MIN_WINDOW_WIDTH), area.width);
+  const width = Math.min(Math.max(Math.round(rect.width), MIN_RAIL_WIDTH), area.width);
   const height = Math.min(Math.max(Math.round(rect.height), MIN_WINDOW_HEIGHT), area.height);
   const x = Math.min(Math.max(Math.round(rect.x), area.x), area.x + area.width - width);
   const y = Math.min(Math.max(Math.round(rect.y), area.y), area.y + area.height - height);
@@ -417,6 +446,7 @@ function hwndToString() {
 function appBarEdgeForMode(mode) {
   if (mode === 'right') return 'right';
   if (mode === 'left') return 'left';
+  if (mode === 'top') return 'top';
   return 'bottom';
 }
 
@@ -430,7 +460,7 @@ function appBarHelperPath() {
 
 function appBarTempPaths() {
   const base = path.join(app.getPath('temp'), `ytdeck-appbar-${process.pid}-${Date.now()}`);
-  return { stop: `${base}.stop`, status: `${base}.json` };
+  return { stop: `${base}.stop`, status: `${base}.json`, go: `${base}.go` };
 }
 
 function safeUnlink(file) {
@@ -450,7 +480,7 @@ function makeAppBarSignature(mode, targetBounds) {
   return [mode, display.id, rectSignature(monitorScreen), Math.round(thickness)].join('|');
 }
 
-function waitForJsonFile(file, timeoutMs = 6500) {
+function waitForJsonFile(file, timeoutMs = 6500, everyMs = 120) {
   const started = Date.now();
   return new Promise((resolve) => {
     const tick = () => {
@@ -463,19 +493,20 @@ function waitForJsonFile(file, timeoutMs = 6500) {
         return resolve({ ok: false, message: err.message || String(err) });
       }
       if (Date.now() - started > timeoutMs) return resolve({ ok: false, message: 'AppBar helper timed out before reporting status.' });
-      setTimeout(tick, 120);
+      setTimeout(tick, everyMs);
     };
     tick();
   });
 }
 
 
-function appBarPowerShellArgs(action, mode = dockMode, targetBounds = null, statusFile = '', stopFile = '') {
+function appBarPowerShellArgs(action, mode = dockMode, targetBounds = null, statusFile = '', stopFile = '', goFile = '') {
   const hwnd = hwndToString();
   const helper = appBarHelperPath();
   const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', helper, '-Action', action, '-Hwnd', hwnd];
   if (statusFile) args.push('-StatusFile', statusFile);
   if (stopFile) args.push('-StopFile', stopFile, '-KeepAlive', '-ParentPid', String(process.pid));
+  if (goFile) args.push('-GoFile', goFile, '-NoPlace');
   if (action === 'register') {
     const display = targetBounds ? screen.getDisplayMatching(targetBounds) : getBestDisplay();
     const monitorDip = display.bounds;
@@ -686,18 +717,22 @@ function removeStaleAppBarFromPreviousRun() {
   }
 }
 
-async function registerAppBarOnce(mode, targetBounds) {
+async function registerAppBarOnce(mode, targetBounds, gate) {
   let settle = null;
   appBarRegisterPending = new Promise((resolve) => { settle = resolve; });
   try {
-    return await registerAppBarOnceInner(mode, targetBounds);
+    return await registerAppBarOnceInner(mode, targetBounds, gate);
   } finally {
     appBarRegisterPending = null;
     settle();
   }
 }
 
-async function registerAppBarOnceInner(mode, targetBounds) {
+// gate (optional): the new helper is started first and held; gate() runs once
+// it is ready, and only then is the old reservation given up and the new one
+// made. That keeps the two rearrangements of the desktop a few frames apart
+// instead of a PowerShell start-up apart, and lets the caller cover them.
+async function registerAppBarOnceInner(mode, targetBounds, gate) {
   const requestSeq = ++appBarRegisterSeq;
   if (process.platform !== 'win32') {
     const result = { ok: true, unsupported: true, message: 'Windows AppBar is only available on Windows.' };
@@ -725,15 +760,73 @@ async function registerAppBarOnceInner(mode, targetBounds) {
     return result;
   }
 
-  await stopResidentAppBar();
-  appBarSignature = signature;
+  let gated = false;
+  const runGate = async () => {
+    if (gated || typeof gate !== 'function') return;
+    gated = true;
+    try { await gate(); } catch {}
+  };
+
+  // A reservation is already live: ask its resident helper to move it. One
+  // rearrangement of the desktop instead of two, and no PowerShell start-up.
+  if (appBarRegistered && appBarProcess && appBarProcess.exitCode === null && appBarStopFile) {
+    const spawnArgs = appBarPowerShellArgs('register', mode, targetBounds);
+    const arg = (name) => spawnArgs[spawnArgs.indexOf(name) + 1];
+    const statusPath = `${appBarStopFile}.moved-${Date.now()}.json`;
+    const moveFile = `${appBarStopFile}.move`;
+    const command = {
+      edge: arg('-Edge'),
+      left: Number(arg('-MonitorLeft')),
+      top: Number(arg('-MonitorTop')),
+      right: Number(arg('-MonitorRight')),
+      bottom: Number(arg('-MonitorBottom')),
+      thickness: Number(arg('-Thickness')),
+      // with a gate the caller is holding the window in its slot itself
+      place: typeof gate !== 'function',
+      status: statusPath,
+    };
+    await runGate();
+    const proc = appBarProcess;
+    let moved = null;
+    try {
+      fs.writeFileSync(`${moveFile}.tmp`, JSON.stringify(command), 'utf8');
+      fs.renameSync(`${moveFile}.tmp`, moveFile);
+      moved = await waitForJsonFile(statusPath, 5000, 20);
+    } catch (err) {
+      moved = { ok: false, message: err.message || String(err) };
+    }
+    safeUnlink(statusPath);
+    safeUnlink(moveFile);
+    appendAppBarLog('AppBar move result', moved);
+    if (requestSeq !== appBarRegisterSeq) {
+      return { ok: false, stale: true, message: 'Stale AppBar move result ignored.' };
+    }
+    if (moved && moved.ok && appBarProcess === proc && proc.exitCode === null) {
+      moved.action = 'register';
+      moved.logFile = appBarLogPath();
+      appBarSignature = signature;
+      appBarRegistered = true;
+      appBarLiveHwnd = hwnd;
+      lastAppBarResult = moved;
+      return moved;
+    }
+    // could not be moved: fall through and register from scratch
+  }
+
+  const held = typeof gate === 'function';
+  if (!held) await stopResidentAppBar();
   const paths = appBarTempPaths();
   safeUnlink(paths.status);
   safeUnlink(paths.stop);
-  appBarStopFile = paths.stop;
-  appBarStatusFile = paths.status;
+  safeUnlink(paths.go);
+  safeUnlink(`${paths.go}.ready`);
+  if (!held) {
+    appBarSignature = signature;
+    appBarStopFile = paths.stop;
+    appBarStatusFile = paths.status;
+  }
 
-  const args = appBarPowerShellArgs('register', mode, targetBounds, paths.status, paths.stop);
+  const args = appBarPowerShellArgs('register', mode, targetBounds, paths.status, paths.stop, held ? paths.go : '');
   // Record BEFORE the shell can accept the reservation. A crash between the
   // spawn and the success callback would otherwise leave a strip that no
   // record points at, and nothing could ever clean it up.
@@ -744,7 +837,7 @@ async function registerAppBarOnceInner(mode, targetBounds) {
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  appBarProcess = child;
+  if (!held) appBarProcess = child;
   let stdout = '';
   let stderr = '';
   child.stdout.on('data', (chunk) => {
@@ -776,7 +869,22 @@ async function registerAppBarOnceInner(mode, targetBounds) {
     }
   });
 
-  const result = await waitForJsonFile(paths.status, 30000);
+  if (held) {
+    const started = Date.now();
+    while (!fs.existsSync(`${paths.go}.ready`) && child.exitCode === null && Date.now() - started < 12000) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    await runGate();
+    await stopResidentAppBar();
+    appBarSignature = signature;
+    appBarStopFile = paths.stop;
+    appBarStatusFile = paths.status;
+    appBarProcess = child;
+    try { fs.writeFileSync(paths.go, 'go', 'utf8'); } catch {}
+  }
+  const result = await waitForJsonFile(paths.status, 30000, held ? 25 : 120);
+  safeUnlink(paths.go);
+  safeUnlink(`${paths.go}.ready`);
   result.stdout = result.stdout || stdout.trim();
   result.stderr = result.stderr || stderr.trim();
   result.logFile = appBarLogPath();
@@ -833,7 +941,11 @@ function rectFromAppBarResult(result, fallback) {
 // while the cursor happens to sit on another monitor silently re-docks the deck
 // there — the "docked on the secondary monitor, jumped to unintended
 // coordinates and got stuck" bug.
-async function positionWindowForDock(mode, preferCursor = false) {
+function nearRect(a, b, slack = 1) {
+  return Math.abs(a.x - b.x) <= slack && Math.abs(a.y - b.y) <= slack && Math.abs(a.width - b.width) <= slack && Math.abs(a.height - b.height) <= slack;
+}
+
+async function positionWindowForDock(mode, preferCursor = false, gate = null) {
   if (!mainWindow || mainWindow.isDestroyed()) return mode;
   if (appBarBusy) {
     appendAppBarLog('Dock positioning skipped because AppBar operation is already busy', { mode });
@@ -843,6 +955,7 @@ async function positionWindowForDock(mode, preferCursor = false) {
   try {
     const display = getBestDisplay(preferCursor);
     if (mode !== 'free') dockTargetDisplayId = display.id;
+    applyMinSizeForMode(mode);
     const target = mode === 'free'
       ? safeFreeBounds(display)
       : deckBoundsForDisplay(display, mode, reserveSpaceEnabled && process.platform === 'win32');
@@ -860,7 +973,23 @@ async function positionWindowForDock(mode, preferCursor = false) {
     applyWindowBounds(target);
     ignoreDisplayMetricsUntil = Date.now() + 1800;
 
-    const result = await registerAppBarOnce(mode, target);
+    // While the shell takes the strip it pushes every window out of it, the
+    // deck included, and would leave it there until the helper reports back
+    // about a second later. One attempt to put it back does not take; trying
+    // every few milliseconds does, within a couple of frames.
+    const win = mainWindow;
+    const holdInSlot = setInterval(() => {
+      if (win.isDestroyed()) return;
+      // within a pixel counts as there: on a scaled display the size read
+      // back is not always the size asked for
+      if (!nearRect(win.getBounds(), target)) applyWindowBounds(target);
+    }, 4);
+    let result;
+    try {
+      result = await registerAppBarOnce(mode, target, gate);
+    } finally {
+      setTimeout(() => clearInterval(holdInSlot), 300);
+    }
     if (result && result.stale) {
       appendAppBarLog('Skipping stale AppBar result in positionWindowForDock', result);
       return mode;
@@ -869,7 +998,11 @@ async function positionWindowForDock(mode, preferCursor = false) {
       const adjusted = anchorDockRectToDisplay(rectFromAppBarResult(result, target), display);
       appendAppBarLog('AppBar reserve succeeded; applying Electron DIP bounds', { target, adjusted, result });
       ignoreDisplayMetricsUntil = Date.now() + 1800;
-      applyWindowBounds(adjusted);
+      // Already there (give or take rounding): leave it be, a second placement
+      // would nudge it by a pixel.
+      // (The two differ by up to two units on a 150% display: 1080 device
+      // pixels are 720 here and 721 or 722 there.)
+      if (!nearRect(mainWindow.getBounds(), adjusted, 2)) applyWindowBounds(adjusted);
       appBarRegistered = true;
     } else {
       applyWindowBounds(target);
@@ -881,6 +1014,633 @@ async function positionWindowForDock(mode, preferCursor = false) {
   } finally {
     setTimeout(() => { appBarBusy = false; applyingDockBounds = false; }, 650);
   }
+}
+
+/* --- Chip drag -------------------------------------------------------------
+ * Dragging a 2560px bar between monitors by its title strip meant carrying the
+ * whole bar: it straddled displays, could not be stood on its side, and had to
+ * be resized after it landed. So the strip is no longer an OS drag region. The
+ * renderer reports a drag, the deck folds down to a small chip that rides the
+ * cursor, every display shows its four edge slots, and letting go either snaps
+ * the deck into the slot under the cursor or opens it floating there.
+ *
+ * None of that motion is done to the real window. Resizing a window on every
+ * frame is neither smooth nor steady - each step is a full relayout and the
+ * frame flashes between sizes. The window is made invisible and moved once;
+ * what the eye follows (the fold, the chip, the slots, the unfold) is drawn in
+ * a transparent, click-through overlay on each display, where it is ordinary
+ * composited animation. */
+const CHIP_SIZE = 124;
+let chipDrag = null;
+let pinEnabled = true;
+let userOpacity = 1;
+const dropOverlays = new Map();
+let dropOverlayIdleTimer = null;
+
+function displayAtPoint(point) {
+  const displays = screen.getAllDisplays();
+  return displays.find((d) => rectContainsPoint(d.bounds, point)) || screen.getDisplayNearestPoint(point);
+}
+
+// Which slot the cursor is in. A slot is entered from well outside it, and the
+// whole of the slot counts - the deck's own title strip lies at the inner edge
+// of its slot, so a slot that ended there would be left by the first pixel of
+// a drag. Where two slots overlap (a corner), the one the cursor is deeper
+// into wins. Outside every slot is a floating drop.
+function dropZoneAt(point) {
+  const display = displayAtPoint(point);
+  const b = display.bounds;
+  const reach = Math.max(90, Math.min(220, Math.round(Math.min(b.width, b.height) * 0.16)));
+  const dist = {
+    bottom: b.y + b.height - point.y,
+    top: point.y - b.y,
+    left: point.x - b.x,
+    right: b.x + b.width - point.x,
+  };
+  let mode = null;
+  let best = 1;
+  for (const key of ['bottom', 'top', 'left', 'right']) {
+    const slot = dockSlotRect(display, key);
+    const thickness = key === 'left' || key === 'right' ? slot.width : slot.height;
+    // ...but on a small display the margins must not swallow the middle.
+    const span = key === 'left' || key === 'right' ? b.width : b.height;
+    const limit = Math.max(reach, Math.min(thickness + 70, Math.max(thickness + 16, Math.round(span * 0.3))));
+    const depth = dist[key] / limit;
+    if (depth < best) { best = depth; mode = key; }
+  }
+  return { display, mode };
+}
+
+function overlayRun(entry, code) {
+  if (!entry || !entry.win || entry.win.isDestroyed()) return Promise.resolve(false);
+  return entry.ready
+    .then((ok) => (ok && !entry.win.isDestroyed() ? entry.win.webContents.executeJavaScript(code) : false))
+    .catch(() => false);
+}
+
+function parkDropOverlay(entry) {
+  entry.openedAt = 0;
+  try { if (!entry.win.isDestroyed()) entry.win.setBounds({ x: entry.rect.x, y: entry.rect.y, width: 1, height: 1 }); } catch {}
+}
+
+// Open an overlay out over its display. It is transparent and click-through,
+// so this shows nothing; it is done as soon as the pointer reaches the title
+// strip because a window that has just been resized takes several frames to
+// present, and a drag that had to wait for that would start with a gap.
+function openDropOverlay(entry) {
+  if (!entry || entry.win.isDestroyed()) return;
+  try {
+    entry.win.setAlwaysOnTop(true, 'screen-saver');
+    if (!entry.openedAt) { entry.win.setBounds(entry.rect); entry.openedAt = Date.now(); }
+    entry.win.moveTop();
+  } catch {}
+}
+
+let dropOverlayRestTimer = null;
+let curtainBusy = false;
+let curtainHold = null;
+function warmDropOverlays(payload) {
+  if (chipDrag) return;
+  clearTimeout(dropOverlayRestTimer);
+  ensureDropOverlays();
+  const art = payload && typeof payload.art === 'string' ? payload.art.slice(0, 400) : '';
+  for (const entry of dropOverlays.values()) {
+    entry.ready.then(() => {
+      if (chipDrag) return;
+      openDropOverlay(entry);
+      if (art) overlayRun(entry, 'preload(' + JSON.stringify(art) + ')');
+    });
+  }
+}
+
+function restDropOverlays() {
+  clearTimeout(dropOverlayRestTimer);
+  dropOverlayRestTimer = setTimeout(() => {
+    if (chipDrag || curtainBusy) return;
+    for (const entry of dropOverlays.values()) parkDropOverlay(entry);
+  }, 2500);
+}
+
+function overlayRect(entry, r) {
+  return { x: r.x - entry.rect.x, y: r.y - entry.rect.y, w: r.width, h: r.height };
+}
+
+function releaseDropOverlaysLater() {
+  // Each overlay is a renderer process of its own; they are kept warm for a
+  // couple of minutes after use and then let go.
+  clearTimeout(dropOverlayIdleTimer);
+  dropOverlayIdleTimer = setTimeout(() => {
+    if (chipDrag || curtainBusy) return;
+    for (const entry of dropOverlays.values()) { try { entry.win.destroy(); } catch {} }
+    dropOverlays.clear();
+    destroyStripCover();
+  }, 120000);
+}
+
+function destroyDropOverlays() {
+  clearTimeout(dropOverlayIdleTimer);
+  destroyStripCover();
+  for (const entry of dropOverlays.values()) { try { entry.win.destroy(); } catch {} }
+  dropOverlays.clear();
+}
+
+// One overlay per display, created hidden. Called when the pointer first
+// reaches the title strip, so they exist by the time a drag begins.
+function ensureDropOverlays() {
+  const displays = screen.getAllDisplays();
+  const live = new Set(displays.map((d) => d.id));
+  for (const [id, entry] of dropOverlays) {
+    if (!live.has(id) || entry.win.isDestroyed()) { try { entry.win.destroy(); } catch {} dropOverlays.delete(id); }
+  }
+  for (const display of displays) {
+    const b = display.bounds;
+    // One pixel short of the monitor on every side: a topmost window that
+    // covers a monitor exactly is taken for a full-screen app.
+    const rect = { x: b.x + 1, y: b.y + 1, width: b.width - 2, height: b.height - 2 };
+    const existing = dropOverlays.get(display.id);
+    if (existing) {
+      existing.display = display;
+      if (JSON.stringify(existing.rect) !== JSON.stringify(rect)) {
+        existing.rect = rect;
+        if (!chipDrag) parkDropOverlay(existing);
+      }
+      continue;
+    }
+    try {
+      const win = new BrowserWindow({
+        ...rect,
+        // thickFrame off: with it, a frameless window is held to the work area,
+        // and the strip the deck has reserved could not be drawn on.
+        show: false, frame: false, thickFrame: false, transparent: true, resizable: false, movable: false,
+        focusable: false, skipTaskbar: true, hasShadow: false, alwaysOnTop: true,
+        webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+      });
+      win.setIgnoreMouseEvents(true);
+      const ready = new Promise((resolve) => {
+        win.webContents.once('did-finish-load', () => {
+          // Shown once, here, as a single transparent pixel, and never hidden
+          // again: Windows fades a window in each time it is shown, and that
+          // fade would be laid over the start of every drag. Changing its size
+          // is not animated.
+          try { parkDropOverlay({ win, rect }); win.showInactive(); } catch {}
+          resolve(true);
+        });
+        win.webContents.once('did-fail-load', () => resolve(false));
+      });
+      win.loadFile(path.join(__dirname, 'dropzones.html'));
+      dropOverlays.set(display.id, { win, ready, rect, display });
+    } catch (err) {
+      appendAppBarLog('Drop overlay could not be created', String(err && err.message));
+    }
+  }
+  if (reserveSpaceEnabled && process.platform === 'win32') ensureStripCover();
+  releaseDropOverlaysLater();
+}
+
+// A window created while the deck still has a strip of the work area reserved
+// is clamped to what was left of it, and the slot along that edge would be
+// drawn off the end of the overlay. Put it back to the whole display; the
+// reservation is being released as the drag starts, so try for a moment.
+function fitDropOverlay(entry, tries = 0) {
+  if (!entry || entry.win.isDestroyed()) return;
+  try {
+    const now = entry.win.getBounds();
+    const want = entry.rect;
+    if (Math.abs(now.width - want.width) <= 1 && Math.abs(now.height - want.height) <= 1 && Math.abs(now.x - want.x) <= 1 && Math.abs(now.y - want.y) <= 1) return;
+    entry.win.setBounds(want);
+  } catch {}
+  if (tries < 8 && chipDrag) setTimeout(() => fitDropOverlay(entry, tries + 1), 120);
+}
+
+function updateDropHighlight(force) {
+  const drag = chipDrag;
+  if (!drag) return;
+  const zone = drag.zone;
+  const key = zone && zone.mode ? zone.display.id + ':' + zone.mode : '';
+  if (!force && key === drag.zoneKey) return;
+  drag.zoneKey = key;
+  for (const [id, entry] of dropOverlays) {
+    const mode = zone && zone.mode && zone.display.id === id ? zone.mode : null;
+    overlayRun(entry, 'hot(' + JSON.stringify(mode) + ')');
+  }
+}
+
+// Put the chip under the cursor, on whichever display the cursor is on.
+function followChip(drag) {
+  if (chipDrag !== drag || drag.ending) return;
+  const point = screen.getCursorScreenPoint();
+  const sig = point.x + ',' + point.y;
+  if (sig === drag.lastPoint) return;
+  drag.lastPoint = sig;
+  drag.zone = dropZoneAt(point);
+  updateDropHighlight(false);
+  const id = drag.zone.display.id;
+  if (id !== drag.chipDisplayId) {
+    overlayRun(dropOverlays.get(drag.chipDisplayId), 'place(null)');
+    drag.chipDisplayId = id;
+  }
+  const entry = dropOverlays.get(id);
+  if (entry) overlayRun(entry, 'place(' + (point.x - entry.rect.x) + ',' + (point.y - entry.rect.y) + ')');
+}
+
+async function beginChipDrag(drag, payload) {
+  const text = (value, max) => (typeof value === 'string' ? value.slice(0, max) : '');
+  const base = { chip: CHIP_SIZE, accent: text(payload && payload.accent, 40), bg: text(payload && payload.bg, 40), art: text(payload && payload.art, 400) };
+  ensureDropOverlays();
+  const setups = [];
+  for (const entry of dropOverlays.values()) {
+    const zones = ['bottom', 'top', 'left', 'right'].map((mode) => ({ mode, ...overlayRect(entry, dockSlotRect(entry.display, mode)) }));
+    // Opened out first, set up second. The page is empty until setup, so
+    // there is nothing to see in between.
+    setups.push(entry.ready.then(() => {
+      if (chipDrag !== drag || entry.win.isDestroyed()) return false;
+      openDropOverlay(entry);
+      fitDropOverlay(entry);
+      return overlayRun(entry, 'setup(' + JSON.stringify({ ...base, zones }) + ')');
+    }));
+  }
+  await Promise.race([Promise.all(setups), new Promise((resolve) => setTimeout(resolve, 700))]);
+  if (chipDrag !== drag || !mainWindow || mainWindow.isDestroyed()) return;
+  // An overlay opened out only just now is not presenting yet; give it the
+  // few frames it needs. Normally it was opened when the pointer arrived and
+  // there is nothing to wait for.
+  const newest = Math.max(0, ...[...dropOverlays.values()].map((entry) => entry.openedAt || 0));
+  const settle = 150 - (Date.now() - newest);
+  if (settle > 0) await new Promise((resolve) => setTimeout(resolve, settle));
+  if (chipDrag !== drag || !mainWindow || mainWindow.isDestroyed()) return;
+  const home = dropOverlays.get(screen.getDisplayMatching(drag.prevBounds).id);
+  for (const entry of dropOverlays.values()) overlayRun(entry, 'on()');
+  if (home) {
+    drag.chipDisplayId = home.display.id;
+    await Promise.race([
+      overlayRun(home, 'stage(' + JSON.stringify(overlayRect(home, drag.prevBounds)) + ')'),
+      new Promise((resolve) => setTimeout(resolve, 300)),
+    ]);
+    // The overlay's frames reach the screen a little after the page has drawn
+    // them. The two pictures are identical, so letting them overlap costs
+    // nothing, while hiding the window early leaves a hole.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  if (chipDrag !== drag || !mainWindow || mainWindow.isDestroyed()) return;
+  try { mainWindow.setOpacity(0); } catch {}
+  if (home) {
+    const point = screen.getCursorScreenPoint();
+    overlayRun(home, 'fold(' + (point.x - home.rect.x) + ',' + (point.y - home.rect.y) + ')');
+  }
+  drag.timer = setInterval(() => followChip(drag), 4);
+}
+
+function startChipDrag(payload) {
+  if (!mainWindow || mainWindow.isDestroyed() || chipDrag || curtainBusy) return false;
+  const bounds = mainWindow.getBounds();
+  if (dockMode === 'free') lastFreeBounds = bounds;
+  const drag = { prevMode: dockMode, prevBounds: bounds, zone: null, zoneKey: '', chipDisplayId: null, lastPoint: '', timer: null, ending: false, started: null };
+  chipDrag = drag;
+  applyingDockBounds = true;
+  // The reserved strip is left alone until the deck lands. Giving it back here
+  // made every maximized window resize under the drag, and a deck put back
+  // where it came from now disturbs nothing at all.
+  applyYtViewBounds();
+  clearTimeout(dropOverlayRestTimer);
+  drag.started = beginChipDrag(drag, payload).catch(() => {});
+  return true;
+}
+
+async function endChipDrag(cancel) {
+  const drag = chipDrag;
+  if (!drag || drag.ending || !mainWindow || mainWindow.isDestroyed()) return false;
+  drag.ending = true;
+  await drag.started;
+  clearInterval(drag.timer);
+  if (!mainWindow || mainWindow.isDestroyed()) { chipDrag = null; return false; }
+  const point = screen.getCursorScreenPoint();
+  const zone = cancel ? null : dropZoneAt(point);
+  let mode;
+  let display;
+  let target;
+  if (cancel) {
+    mode = drag.prevMode;
+    target = drag.prevBounds;
+    display = screen.getDisplayMatching(target);
+  } else if (zone.mode) {
+    mode = zone.mode;
+    display = zone.display;
+    target = dockSlotRect(display, mode);
+  } else {
+    // Floating: the deck opens with its title strip under the cursor, where
+    // the hand already is, and is kept wholly on the display it was dropped on.
+    mode = 'free';
+    display = zone.display;
+    const work = display.workArea;
+    const base = lastFreeBounds && lastFreeBounds.width > 0 ? lastFreeBounds : freeBoundsForDisplay(display);
+    const width = Math.min(base.width, work.width);
+    const height = Math.min(base.height, work.height);
+    target = {
+      x: Math.min(Math.max(Math.round(point.x - width / 2), work.x), work.x + work.width - width),
+      y: Math.min(Math.max(Math.round(point.y - 11), work.y), work.y + work.height - height),
+      width,
+      height,
+    };
+  }
+
+  // The real window goes to its place unseen and is laid out there while the
+  // overlay plays the unfold.
+  applyMinSizeForMode(mode);
+  dockMode = mode;
+  manualResizeSinceDock = false;
+  if (mode === 'free') lastFreeBounds = target;
+  else dockTargetDisplayId = display.id;
+  applyWindowBounds(target);
+  sendDockMode();
+  writeDockMemory();
+  try { mainWindow.webContents.send('deck-chip', { phase: 'end', mode }); } catch {}
+
+  const home = drag.prevBounds;
+  const backHome = mode === drag.prevMode && home.x === target.x && home.y === target.y && home.width === target.width && home.height === target.height;
+  const stage = dropOverlays.get(display.id);
+  for (const [id, entry] of dropOverlays) {
+    if (id !== display.id) overlayRun(entry, 'place(null)');
+  }
+  if (stage) {
+    if (drag.chipDisplayId !== display.id) {
+      overlayRun(stage, 'place(' + Math.round(target.x + target.width / 2 - stage.rect.x) + ',' + Math.round(target.y + target.height / 2 - stage.rect.y) + ')');
+    }
+    await Promise.race([
+      // Put straight back where it was: no journey to show, so be brief.
+      overlayRun(stage, 'land(' + JSON.stringify(overlayRect(stage, target)) + ',0,' + (backHome ? 170 : 280) + ')'),
+      new Promise((resolve) => setTimeout(resolve, 600)),
+    ]);
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) { chipDrag = null; return false; }
+  // A window moved onto a display with another scale factor can come out at
+  // the wrong size the first time; make sure before it is shown.
+  for (let i = 0; i < 3; i += 1) {
+    const now = mainWindow.getBounds();
+    if (now.x === target.x && now.y === target.y && now.width === target.width && now.height === target.height) break;
+    applyWindowBounds(target);
+  }
+  chipDrag = null;
+  applyYtViewBounds();
+  try { mainWindow.setOpacity(userOpacity); } catch {}
+  for (const entry of dropOverlays.values()) overlayRun(entry, 'off()');
+  const offAt = Date.now();
+  setTimeout(() => {
+    if (chipDrag || curtainBusy) return;
+    for (const entry of dropOverlays.values()) parkDropOverlay(entry);
+  }, 260);
+  releaseDropOverlaysLater();
+  try { mainWindow.setAlwaysOnTop(pinEnabled, 'screen-saver'); } catch {}
+  const p = drag.prevBounds;
+  const samePlace = mode === drag.prevMode && p.x === target.x && p.y === target.y && p.width === target.width && p.height === target.height;
+  const givesUp = mode === 'free' && (appBarRegistered || appBarProcess);
+  const takes = mode !== 'free' && reserveSpaceEnabled && process.platform === 'win32' && !(samePlace && appBarRegistered);
+  if (givesUp || takes) {
+    // Reserving (or giving back) a strip makes Windows resize every maximized
+    // window on that display at once, in whatever order they repaint. That is
+    // done behind a still picture of the display, which is then faded away.
+    const ids = new Set();
+    if (appBarRegistered || appBarProcess) ids.add(screen.getDisplayMatching(p).id);
+    if (takes) ids.add(display.id);
+    curtainBusy = true;
+    let raised = false;
+    const raise = async () => {
+      // not before the slots and the dimming have faded out of the picture
+      const wait = 250 - (Date.now() - offAt);
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      raised = await raiseCurtain([...ids], takes ? { displayId: display.id, mode, rect: target } : null);
+    };
+    try {
+      if (givesUp) {
+        await raise();
+        await unregisterAppBarAndWait(2500);
+        appBarRegistered = false;
+      } else {
+        await positionWindowForDock(mode, false, raise);
+      }
+      sendDockMode();
+      // the other windows repaint at their new sizes before the still lifts
+      if (raised) await new Promise((resolve) => setTimeout(resolve, 240));
+    } finally {
+      await lowerCurtain(raised ? 300 : 0);
+      clearInterval(curtainHold);
+      curtainBusy = false;
+      if (!chipDrag) for (const entry of dropOverlays.values()) parkDropOverlay(entry);
+    }
+  }
+  setTimeout(() => { applyingDockBounds = false; }, 450);
+  return true;
+}
+
+/* --- Curtain: covering the desktop while Windows rearranges it -------------
+ * A still of each affected display is laid over it (the deck's own rectangle
+ * is cut out, so the deck stays live), the reservation changes underneath,
+ * and the still is faded out over the new arrangement. */
+async function captureDisplayStill(display) {
+  const size = {
+    width: Math.round(display.bounds.width * display.scaleFactor),
+    height: Math.round(display.bounds.height * display.scaleFactor),
+  };
+  const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: size });
+  const source = sources.find((s) => String(s.display_id) === String(display.id)) || (sources.length === 1 ? sources[0] : null);
+  if (!source || source.thumbnail.isEmpty()) return null;
+  // Lossless: a JPEG differs just enough from the live picture to shimmer when
+  // the still goes up and when it lifts.
+  return source.thumbnail;
+}
+
+// Where the curtain window may stand on a display. The shell pushes every
+// window that sticks out of the new work area back into it, the curtain too,
+// which would slide the still across the screen. A window whose top-left
+// corner is already the work area's corner cannot be pushed, so:
+//   strip on the right or bottom  -> the whole display, from its exact corner
+//   strip on the left or top      -> everything but the strip (the deck is
+//                                    there, and is held in place separately)
+function curtainRectFor(display, strip) {
+  const b = display.bounds;
+  const rect = { x: b.x, y: b.y, width: b.width - 1, height: b.height - 1 };
+  if (strip && strip.displayId === display.id) {
+    if (strip.mode === 'left') { rect.x = b.x + strip.rect.width; rect.width = b.width - strip.rect.width - 1; }
+    if (strip.mode === 'top') { rect.y = b.y + strip.rect.height; rect.height = b.height - strip.rect.height - 1; }
+  }
+  return rect;
+}
+
+// The strip cover: a small extra window for the one place the curtain cannot
+// stand - a strip on the left or top edge, where the deck itself is pushed out
+// for a couple of frames when the shell takes the strip. It shows the still's
+// picture of the strip over the strip. See cover() in dropzones.html.
+let stripCover = null;
+function ensureStripCover() {
+  if (stripCover && !stripCover.win.isDestroyed()) return stripCover;
+  try {
+    const p = screen.getPrimaryDisplay().bounds;
+    const home = { x: p.x + 3, y: p.y + 1, width: 1, height: 1 };
+    const win = new BrowserWindow({
+      ...home,
+      type: 'toolbar',
+      show: false, frame: false, thickFrame: false, transparent: true, resizable: false, movable: false,
+      focusable: false, skipTaskbar: true, hasShadow: false, alwaysOnTop: true,
+      webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+    });
+    win.setIgnoreMouseEvents(true);
+    const ready = new Promise((resolve) => {
+      win.webContents.once('did-finish-load', () => { try { win.showInactive(); } catch {} resolve(true); });
+      win.webContents.once('did-fail-load', () => resolve(false));
+    });
+    win.loadFile(path.join(__dirname, 'dropzones.html'));
+    stripCover = { win, ready, home, up: false, armed: false, rect: null };
+    // Once the shell does slide the cover off the strip, its work is done:
+    // take the picture down at once, or it would show beside the deck when
+    // the curtain lifts.
+    win.on('move', () => {
+      const cover = stripCover;
+      if (!cover || cover.win !== win || !cover.up || !cover.armed || !cover.rect) return;
+      const now = win.getBounds();
+      if (now.x === cover.rect.x && now.y === cover.rect.y) return;
+      cover.up = false;
+      cover.armed = false;
+      overlayRun(cover, 'uncover(0)');
+      setTimeout(() => { if (!cover.up && !win.isDestroyed()) { try { win.setBounds(cover.home); } catch {} } }, 60);
+    });
+  } catch {
+    stripCover = null;
+  }
+  return stripCover;
+}
+
+function destroyStripCover() {
+  if (stripCover) { try { stripCover.win.destroy(); } catch {} }
+  stripCover = null;
+}
+
+// Where the cover stands: exactly on the strip. It is a tool window, and the
+// shell's first pass - the one that knocks the deck out of the strip - leaves
+// tool windows alone. (A later pass may slide it onto the work area, where it
+// is under the curtain; by then the deck is long back.)
+function stripCoverRect(display, strip) {
+  if (!strip || strip.displayId !== display.id) return null;
+  if (strip.mode !== 'left' && strip.mode !== 'top') return null;
+  return { x: strip.rect.x, y: strip.rect.y, width: strip.rect.width, height: strip.rect.height };
+}
+
+async function raiseStripCover(entry, strip, image) {
+  const rect = stripCoverRect(entry.display, strip);
+  const cover = rect ? ensureStripCover() : null;
+  if (!cover) return false;
+  if (!(await cover.ready) || cover.win.isDestroyed()) return false;
+  try {
+    cover.win.setAlwaysOnTop(true, 'screen-saver');
+    cover.win.setBounds(rect);
+    cover.win.moveTop();
+    // the curtain goes above it, so the copy that slides over the work area
+    // is hidden under the curtain
+    entry.win.moveTop();
+  } catch {}
+  cover.up = true;
+  cover.rect = rect;
+  // A window moved onto a display with another scale factor can come out at
+  // the wrong size the first time.
+  for (let i = 0; i < 4; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    if (cover.win.isDestroyed()) return false;
+    const now = cover.win.getBounds();
+    if (now.x === rect.x && now.y === rect.y && now.width === rect.width && now.height === rect.height) break;
+    try { cover.win.setBounds(rect); } catch {}
+  }
+  cover.armed = true;
+  // just the strip's part of the still
+  const b = entry.display.bounds;
+  const size = image.getSize();
+  const kx = size.width / b.width;
+  const ky = size.height / b.height;
+  const part = image.crop({
+    x: Math.round((rect.x - b.x) * kx),
+    y: Math.round((rect.y - b.y) * ky),
+    width: Math.min(size.width, Math.round(rect.width * kx)),
+    height: Math.min(size.height, Math.round(rect.height * ky)),
+  });
+  const url = 'data:image/png;base64,' + part.toPNG().toString('base64');
+  const t = strip.mode === 'left' ? rect.width : rect.height;
+  return overlayRun(cover, 'cover(' + [JSON.stringify(url), JSON.stringify(strip.mode), t, rect.width, rect.height].join(',') + ')');
+}
+
+async function lowerStripCover(ms) {
+  const cover = stripCover;
+  if (!cover || !cover.up || cover.win.isDestroyed()) return;
+  cover.up = false;
+  cover.armed = false;
+  await overlayRun(cover, 'uncover(' + Math.max(0, ms) + ')');
+  setTimeout(() => {
+    if (cover.up || cover.win.isDestroyed()) return;
+    try { cover.win.setBounds(cover.home); } catch {}
+  }, ms + 80);
+}
+
+async function raiseCurtain(displayIds, strip) {
+  const jobs = [];
+  const stands = [];
+  for (const id of displayIds) {
+    const entry = dropOverlays.get(id);
+    if (!entry || entry.win.isDestroyed()) continue;
+    const want = curtainRectFor(entry.display, strip);
+    stands.push({ entry, want });
+    jobs.push((async () => {
+      try { entry.win.setAlwaysOnTop(true, 'screen-saver'); entry.win.setBounds(want); entry.openedAt = Date.now(); entry.win.moveTop(); } catch {}
+      const image = await captureDisplayStill(entry.display);
+      if (!image) return false;
+      const url = 'data:image/png;base64,' + image.toPNG().toString('base64');
+      // a window that has just changed size needs a few frames before it presents
+      const settle = 90 - (Date.now() - entry.openedAt);
+      if (settle > 0) await new Promise((resolve) => setTimeout(resolve, settle));
+      const b = entry.display.bounds;
+      const box = { x: b.x - want.x, y: b.y - want.y, w: b.width, h: b.height };
+      const jobsHere = [overlayRun(entry, 'freeze(' + JSON.stringify(url) + ',' + JSON.stringify(box) + ')')];
+      if (strip && strip.displayId === id) jobsHere.push(raiseStripCover(entry, strip, image).catch(() => false));
+      return (await Promise.all(jobsHere))[0];
+    })().catch(() => false));
+  }
+  // belt and braces: should a curtain be moved after all, put it back at once
+  clearInterval(curtainHold);
+  curtainHold = setInterval(() => {
+    for (const { entry, want } of stands) {
+      if (entry.win.isDestroyed()) continue;
+      const now = entry.win.getBounds();
+      if (now.x !== want.x || now.y !== want.y || now.width !== want.width || now.height !== want.height) {
+        try { entry.win.setBounds(want); } catch {}
+      }
+    }
+  }, 4);
+  const done = await Promise.race([Promise.all(jobs), new Promise((resolve) => setTimeout(() => resolve([]), 2000))]);
+  return done.some(Boolean);
+}
+
+async function lowerCurtain(ms) {
+  const jobs = [];
+  for (const entry of dropOverlays.values()) jobs.push(overlayRun(entry, 'thaw(' + Math.max(0, ms) + ')'));
+  jobs.push(lowerStripCover(ms));
+  await Promise.race([Promise.all(jobs), new Promise((resolve) => setTimeout(resolve, ms + 400))]);
+}
+
+// Where the deck was last put, so it comes back there instead of at the bottom
+// of whichever monitor the cursor happens to be on.
+function dockMemoryPath() {
+  return path.join(documentsStorePath().dir, 'dock-last.json');
+}
+
+function writeDockMemory() {
+  try {
+    fs.writeFileSync(dockMemoryPath(), JSON.stringify({ mode: dockMode, displayId: dockTargetDisplayId, free: lastFreeBounds }));
+  } catch {}
+}
+
+function readDockMemory() {
+  try {
+    const data = JSON.parse(fs.readFileSync(dockMemoryPath(), 'utf8'));
+    if (['bottom', 'top', 'left', 'right', 'free'].includes(data.mode)) dockMode = data.mode;
+    if (displayById(data.displayId)) dockTargetDisplayId = data.displayId;
+    const f = data.free;
+    if (f && [f.x, f.y, f.width, f.height].every(Number.isFinite) && f.width > 0 && f.height > 0) lastFreeBounds = f;
+  } catch {}
 }
 
 function sendDockMode() {
@@ -897,6 +1657,7 @@ async function applyDockMode(mode, preferCursor = false) {
   await positionWindowForDock(dockMode, preferCursor);
   setTimeout(() => { applyingDockBounds = false; }, 450);
   sendDockMode();
+  writeDockMemory();
   return dockMode;
 }
 
@@ -904,7 +1665,7 @@ async function cycleDockMode() {
   if (manualResizeSinceDock) {
     return applyDockMode('bottom', true);
   }
-  const order = ['bottom', 'right', 'left', 'free'];
+  const order = ['bottom', 'right', 'top', 'left', 'free'];
   const idx = order.indexOf(dockMode);
   return applyDockMode(order[(idx + 1) % order.length], true);
 }
@@ -1131,6 +1892,7 @@ async function createWindow() {
   });
 
   mainWindow.on('closed', () => {
+    destroyDropOverlays();
     destroyYtView();
     mainWindow = null;
   });
@@ -1159,6 +1921,7 @@ app.whenReady().then(async () => {
   removeLegacyAccountArtifacts();
   removeStaleAppBarFromPreviousRun();
   reserveSpaceEnabled = readPersistedReserveSpace();
+  readDockMemory();
   adHandlingEnabled = readPersistedFlag('blockAds', true);
   installAdFilter();
   appendAppBarLog('Startup preferences', { reserveSpaceEnabled, adHandlingEnabled });
@@ -1224,6 +1987,10 @@ app.on('will-quit', () => {
 // it ought to be - the two can disagree, and reporting the intent hides that.
 ipcMain.handle('deck:getBounds', () => actualWindowBounds() || getDeckBounds());
 ipcMain.handle('deck:getOrigin', () => appOrigin);
+ipcMain.handle('deck:dragWarm', (_event, payload) => { warmDropOverlays(payload); return true; });
+ipcMain.handle('deck:dragRest', () => { restDropOverlays(); return true; });
+ipcMain.handle('deck:dragStart', (_event, payload) => startChipDrag(payload));
+ipcMain.handle('deck:dragEnd', (_event, cancel) => endChipDrag(cancel === true));
 ipcMain.handle('deck:dockBottom', async () => {
   if (!mainWindow) return false;
   return cycleDockMode();
@@ -1232,14 +1999,17 @@ ipcMain.handle('deck:setReserveSpace', async (_event, value) => setReserveSpaceE
 ipcMain.handle('deck:getReserveSpace', () => ({ enabled: reserveSpaceEnabled, registered: appBarRegistered, mode: dockMode, appBarStatus: lastAppBarResult }));
 ipcMain.handle('deck:setAlwaysOnTop', (_event, value) => {
   if (!mainWindow) return false;
-  mainWindow.setAlwaysOnTop(Boolean(value), 'screen-saver');
+  pinEnabled = Boolean(value);
+  if (!chipDrag) mainWindow.setAlwaysOnTop(pinEnabled, 'screen-saver');
   return true;
 });
 ipcMain.handle('deck:setOpacity', (_event, value) => {
   if (!mainWindow) return false;
   const raw = Number(value);
   const opacity = Math.min(1, Math.max(0, Number.isFinite(raw) ? raw : 1));
-  mainWindow.setOpacity(opacity);
+  userOpacity = opacity;
+  // While the deck is being carried the window is held invisible.
+  if (!chipDrag) mainWindow.setOpacity(opacity);
   return opacity;
 });
 ipcMain.handle('deck:minimize', () => {
@@ -1965,7 +2735,7 @@ function applyYtViewBounds() {
   if (!ytView) return;
   // No bounds means the deck has no panel to show it in - a layout narrow
   // enough to drop the preview, for instance - so there is nowhere to be.
-  const hidden = ytViewLoading || ytViewHiddenByModal || !ytViewBounds;
+  const hidden = ytViewLoading || ytViewHiddenByModal || !ytViewBounds || !!chipDrag;
   const place = () => {
     if (!ytViewBounds) return;
     const r = ytViewBounds;

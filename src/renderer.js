@@ -1698,7 +1698,7 @@ function updateControls() {
     const mode = state.settings.themeMode || 'aurora';
     const themeName = themeDisplayName(mode);
     const shortName = themeName.replace(/\s+/g, '').slice(0, 9);
-    els.themeBtn.innerHTML = `${iconSvg('theme')}<span>Theme:${escapeHtml(shortName)}</span>`;
+    els.themeBtn.innerHTML = `${iconSvg('theme')}<span class="theme-label"><span class="theme-short">Theme:${escapeHtml(shortName)}</span><span class="theme-full">${escapeHtml(themeName)}</span></span>`;
     els.themeBtn.title = `Theme: ${themeName} — ${t('ctRightClickHint')}`;
     els.themeBtn.classList.toggle('active', mode === 'adaptive');
   }
@@ -4202,7 +4202,7 @@ function pushYtBounds() {
 }
 
 function scheduleYtBounds() {
-  if (!ytMode) return;
+  if (!ytMode || document.body.classList.contains('chip-mode')) return;
   clearTimeout(ytBoundsTimer);
   ytBoundsTimer = window.setTimeout(pushYtBounds, 60);
 }
@@ -4522,7 +4522,10 @@ function wireEvents() {
 
   window.deckAPI?.onLockChanged?.((payload) => {
     const mode = typeof payload === 'string' ? payload : (payload?.mode || (payload ? 'bottom' : 'free'));
-    document.body.dataset.dock = mode;
+    // "top" is the bottom bar at the other edge: same layout, so it wears the
+    // same dock value and keeps its real edge alongside.
+    document.body.dataset.dock = mode === 'top' ? 'bottom' : mode;
+    document.body.dataset.edge = mode;
     // The shutdown routine releases the reserved strip before the fade-out.
     // That is a transient teardown, not the user's choice, so it must never be
     // written back as the saved preference (the deck used to start with SPACE
@@ -4531,11 +4534,12 @@ function wireEvents() {
       state.settings.reserveSpace = payload.reserveSpaceEnabled;
     }
     els.dockBtn.classList.toggle('active', mode !== 'free');
-    els.dockBtn.textContent = mode === 'bottom' ? 'DOCK B' : mode === 'right' ? 'DOCK R' : mode === 'left' ? 'DOCK L' : 'DOCK';
+    els.dockBtn.textContent = mode === 'bottom' ? 'DOCK B' : mode === 'top' ? 'DOCK T' : mode === 'right' ? 'DOCK R' : mode === 'left' ? 'DOCK L' : 'DOCK';
     updateReserveButton(payload);
     updateLayoutClass();
   });
   window.deckAPI?.onDisplayChanged?.(() => updateLayoutClass());
+  wireChipDrag();
   window.deckAPI?.onTrayCommand?.((command) => {
     if (command === 'playPause') playOrPause();
     else if (command === 'next') playNext(false, { manual: true });
@@ -4625,12 +4629,92 @@ function updateReserveButton(payload = {}) {
   const message = payload.appBarStatus?.message || '';
   els.reserveBtn.classList.toggle('active', enabled && registered);
   els.reserveBtn.classList.toggle('warn', failed);
-  els.reserveBtn.textContent = !enabled ? 'SPACE OFF' : registered ? 'SPACE ON' : 'SPACE FAIL';
+  // Only a registration that was tried and refused is a failure. A floating
+  // deck reserves nothing, and a deck that has just been docked is still
+  // waiting on the shell; neither used to read anything but FAIL.
+  const refused = failed && payload.appBarStatus && payload.appBarStatus.action === 'register' && payload.appBarStatus.ok === false;
+  els.reserveBtn.classList.toggle('warn', Boolean(refused));
+  els.reserveBtn.textContent = !enabled ? 'SPACE OFF' : registered ? 'SPACE ON' : refused ? 'SPACE FAIL' : 'SPACE';
   els.reserveBtn.title = !enabled
     ? (lang() === 'en' ? 'Reserve space is off. The deck will float above other windows.' : '공간 예약이 꺼져 있어 덱이 다른 창 위에 떠 있습니다.')
     : registered
       ? (lang() === 'en' ? 'Reserve space is active. Maximize a window again to make it stop before the deck.' : '공간 예약이 켜졌습니다. 기존 최대화 창은 복원 후 다시 최대화해 보세요.')
       : (lang() === 'en' ? `Reserve space failed. ${message}${payload.appBarStatus?.logFile ? ` Log: ${payload.appBarStatus.logFile}` : ''}` : `공간 예약 등록에 실패했습니다. ${message}${payload.appBarStatus?.logFile ? ` 로그: ${payload.appBarStatus.logFile}` : ''}`);
+}
+
+/* Carrying the deck: the title strip is not an OS drag region any more. A press
+ * that travels a few pixels folds the deck into a square that follows the
+ * cursor; release unfolds it where it was dropped. The motion is drawn by the
+ * main process in overlays, not by this window: here the page only swaps to a
+ * plain chip face, which is the picture the overlay starts from and ends on. */
+function wireChipDrag() {
+  const bar = document.querySelector('[data-drag-zone]');
+  const app = document.getElementById('app');
+  const art = document.getElementById('chipArt');
+  if (!bar || !app || !window.deckAPI?.dragStart) return;
+  let press = null;
+  let carrying = false;
+  const fold = () => {
+    const thumb = artOf();
+    if (art) art.classList.toggle('no-art', !thumb);
+    if (art) art.style.backgroundImage = thumb ? 'url("' + String(thumb).replace(/"/g, '%22') + '")' : '';
+    document.body.classList.remove('chip-out');
+    document.body.classList.add('chip-mode');
+    const accent = getComputedStyle(document.body).getPropertyValue('--accent').trim();
+    const bg = getComputedStyle(document.getElementById('chipFace')).backgroundColor;
+    // Two frames, so the chip face is on screen before the overlay takes over
+    // from an identical picture.
+    requestAnimationFrame(() => requestAnimationFrame(() => { window.deckAPI.dragStart({ accent, bg, art: thumb || '' }); }));
+  };
+  const unfold = () => {
+    if (!document.body.classList.contains('chip-mode')) return;
+    document.body.classList.remove('chip-mode');
+    document.body.classList.add('chip-out');
+    updateLayoutClass();
+    scheduleYtBounds();
+    kickProgressFrame();
+    window.setTimeout(() => { document.body.classList.remove('chip-out'); scheduleYtBounds(); }, 420);
+  };
+  const finish = (cancel) => {
+    if (!press) return;
+    const was = carrying;
+    press = null;
+    carrying = false;
+    if (!was) return;
+    // The fold waits two frames before telling main; a release inside those
+    // frames must not arrive first.
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      Promise.resolve(window.deckAPI.dragEnd(cancel === true)).then((ok) => { if (!ok) unfold(); }, unfold);
+    }));
+  };
+  // The overlays take a moment to exist the first time; start them as soon as
+  // the pointer is over the strip rather than when the drag begins.
+  const artOf = () => (currentItem && (currentItem.thumbnail || (currentItem.videoId ? thumbnailForVideo(currentItem.videoId) : ''))) || '';
+  let warmArt = null;
+  bar.addEventListener('pointerenter', () => {
+    const thumb = artOf();
+    // Have the artwork decoded here and in the overlays before it is needed.
+    if (thumb) { warmArt = new Image(); warmArt.src = thumb; if (art) art.style.backgroundImage = 'url("' + String(thumb).replace(/"/g, '%22') + '")'; }
+    window.deckAPI.dragWarm?.({ art: thumb });
+  });
+  bar.addEventListener('pointerleave', () => { if (!carrying) window.deckAPI.dragRest?.(); });
+  bar.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0 || press) return;
+    if (event.target.closest('button, input, select, a, .clock-pill')) return;
+    press = { x: event.screenX, y: event.screenY };
+    try { bar.setPointerCapture(event.pointerId); } catch {}
+  });
+  bar.addEventListener('pointermove', (event) => {
+    if (!press || carrying) return;
+    if (Math.hypot(event.screenX - press.x, event.screenY - press.y) < 6) return;
+    carrying = true;
+    fold();
+  });
+  bar.addEventListener('pointerup', () => finish(false));
+  bar.addEventListener('pointercancel', () => finish(true));
+  bar.addEventListener('lostpointercapture', () => finish(false));
+  window.addEventListener('keydown', (event) => { if (event.key === 'Escape' && carrying) finish(true); });
+  window.deckAPI.onChip?.((payload) => { if (payload && payload.phase === 'end') unfold(); });
 }
 
 function updateLayoutClass() {
@@ -4641,6 +4725,9 @@ function updateLayoutClass() {
   document.body.classList.toggle('is-slim', h >= 104 && h < 164);
   document.body.classList.toggle('is-low', h < 200);
   document.body.classList.toggle('is-narrow', w < 760);
+  // A side dock an eighth of the screen wide: one column of everything.
+  document.body.classList.toggle('is-rail', w < 250);
+  document.body.classList.toggle('is-rail-thin', w < 130);
   document.body.classList.toggle('is-dock-side', dock === 'right' || dock === 'left');
   document.body.classList.toggle('is-portraitish', dock === 'right' || dock === 'left' || h > w * 0.82);
 }

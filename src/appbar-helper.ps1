@@ -1,7 +1,7 @@
 param(
   [Parameter(Mandatory=$true)][ValidateSet('register','remove')][string]$Action,
   [Parameter(Mandatory=$true)][string]$Hwnd,
-  [ValidateSet('bottom','right','left')][string]$Edge = 'bottom',
+  [ValidateSet('bottom','right','left','top')][string]$Edge = 'bottom',
   [int]$MonitorLeft = 0,
   [int]$MonitorTop = 0,
   [int]$MonitorRight = 0,
@@ -10,6 +10,10 @@ param(
   [string]$StatusFile = '',
   [string]$StopFile = '',
   [int]$ParentPid = 0,
+  [string]$GoFile = '',
+  # The caller places the window itself. Two programs placing it round a
+  # scaled display's coordinates differently, and the deck shifts by a pixel.
+  [switch]$NoPlace,
   [switch]$KeepAlive
 )
 
@@ -115,6 +119,7 @@ function New-AppBarData([string]$windowHandle) {
   switch ($Edge) {
     'left'   { $data.uEdge = [YTDeckAppBarNative]::ABE_LEFT }
     'right'  { $data.uEdge = [YTDeckAppBarNative]::ABE_RIGHT }
+    'top'    { $data.uEdge = [YTDeckAppBarNative]::ABE_TOP }
     default  { $data.uEdge = [YTDeckAppBarNative]::ABE_BOTTOM }
   }
   return $data
@@ -201,6 +206,7 @@ function Apply-Thickness([ref]$data) {
   switch ($Edge) {
     'left'  { $right = $left + $t }
     'right' { $left = $right - $t }
+    'top'   { $bottom = $top + $t }
     default { $top = $bottom - $t }
   }
   $data.Value.rc = New-Rect $left $top $right $bottom
@@ -254,15 +260,68 @@ function Parent-IsAlive() {
   try { $null = Get-Process -Id $ParentPid -ErrorAction Stop; return $true } catch { return $false }
 }
 
+# Move the existing reservation to another edge or monitor in ONE step. Giving
+# the strip back and reserving a new one are two rearrangements of the desktop,
+# about a second each; ABM_SETPOS on the live appbar is a single one.
+function Move-AppBar([string]$moveFile) {
+  $statusPath = ''
+  try {
+    $cmd = [System.IO.File]::ReadAllText($moveFile) | ConvertFrom-Json
+    try { [System.IO.File]::Delete($moveFile) } catch {}
+    $statusPath = [string]$cmd.status
+    $script:Edge = [string]$cmd.edge
+    $script:MonitorLeft = [int]$cmd.left
+    $script:MonitorTop = [int]$cmd.top
+    $script:MonitorRight = [int]$cmd.right
+    $script:MonitorBottom = [int]$cmd.bottom
+    $script:Thickness = [int]$cmd.thickness
+    $d = New-AppBarData $Hwnd
+    Set-FullMonitorRect ([ref]$d)
+    $q = [YTDeckAppBarNative]::SHAppBarMessage([YTDeckAppBarNative]::ABM_QUERYPOS, [ref]$d)
+    Apply-Thickness ([ref]$d)
+    $s = [YTDeckAppBarNative]::SHAppBarMessage([YTDeckAppBarNative]::ABM_SETPOS, [ref]$d)
+    $ok = ($s.ToInt64() -ne 0)
+    $place = $true
+    if (($cmd.PSObject.Properties.Name -contains 'place') -and (-not $cmd.place)) { $place = $false }
+    if ($ok -and $place) {
+      [void][YTDeckAppBarNative]::SetWindowPos(
+        $d.hWnd,
+        [YTDeckAppBarNative]::HWND_TOPMOST,
+        $d.rc.left,
+        $d.rc.top,
+        [Math]::Max(1, $d.rc.right - $d.rc.left),
+        [Math]::Max(1, $d.rc.bottom - $d.rc.top),
+        [YTDeckAppBarNative]::SWP_NOACTIVATE -bor [YTDeckAppBarNative]::SWP_SHOWWINDOW
+      )
+      [void][YTDeckAppBarNative]::SHAppBarMessage([YTDeckAppBarNative]::ABM_WINDOWPOSCHANGED, [ref]$d)
+    }
+    $message = if ($ok) { 'AppBar moved.' } else { 'ABM_SETPOS returned 0 while moving the appbar.' }
+    $obj = StatusObject $ok $message ([ref]$d) ([IntPtr]::Zero) ([IntPtr]::new(1)) $q $s
+    $obj.moved = $true
+    $json = $obj | ConvertTo-Json -Depth 6 -Compress
+    if ($statusPath) { [System.IO.File]::WriteAllText($statusPath, $json, [System.Text.Encoding]::UTF8) }
+  } catch {
+    try {
+      $json = @{ ok = $false; action = 'register'; moved = $true; message = $_.Exception.Message } | ConvertTo-Json -Compress
+      if ($statusPath) { [System.IO.File]::WriteAllText($statusPath, $json, [System.Text.Encoding]::UTF8) }
+    } catch {}
+  }
+}
+
 function Wait-Until-Stop([IntPtr]$hwnd) {
   if (-not $KeepAlive) { return }
+  $moveFile = if ([string]::IsNullOrWhiteSpace($StopFile)) { '' } else { "$StopFile.move" }
+  $ticks = 0
   while ($true) {
     if (-not [string]::IsNullOrWhiteSpace($StopFile) -and [System.IO.File]::Exists($StopFile)) { break }
+    if ($moveFile -and [System.IO.File]::Exists($moveFile)) { Move-AppBar $moveFile }
+    $ticks++
+    if (($ticks % 40) -ne 0) { Start-Sleep -Milliseconds 25; continue }
     if (-not (Parent-IsAlive)) { break }
     # The reservation belongs to this window; once it is destroyed the strip
     # must be handed back immediately instead of waiting for the parent to die.
     if (-not [YTDeckAppBarNative]::IsWindow($hwnd)) { break }
-    Start-Sleep -Milliseconds 200
+    Start-Sleep -Milliseconds 25
   }
 }
 
@@ -282,6 +341,23 @@ try {
     exit 0
   }
 
+  # Started ahead of time: everything slow (starting PowerShell, compiling the
+  # native calls) is done by now, and the reservation itself waits for the go
+  # signal so the deck can cover the moment the other windows are rearranged.
+  if (-not [string]::IsNullOrWhiteSpace($GoFile)) {
+    try { [System.IO.File]::WriteAllText("$GoFile.ready", 'ready') } catch {}
+    $waited = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastParentCheck = 0
+    while (-not [System.IO.File]::Exists($GoFile)) {
+      if ($waited.ElapsedMilliseconds -gt 20000) { break }
+      if (($waited.ElapsedMilliseconds - $lastParentCheck) -gt 1000) {
+        $lastParentCheck = $waited.ElapsedMilliseconds
+        if (-not (Parent-IsAlive)) { exit 0 }
+      }
+      Start-Sleep -Milliseconds 15
+    }
+  }
+
   # AppBar registration is associated with the Electron window HWND.  The helper
   # must NOT unregister in a finally block; otherwise Windows removes the reserved
   # work area as soon as this helper exits.
@@ -298,7 +374,7 @@ try {
   $message = if ($ok) { 'AppBar registered and resident helper is keeping the reserved work area alive.' } else { 'ABM_NEW or ABM_SETPOS returned 0. The shell did not accept this HWND/position as an appbar.' }
 
   # Put the actual Electron window exactly on the rectangle accepted by the shell.
-  if ($ok) {
+  if ($ok -and -not $NoPlace) {
     [void][YTDeckAppBarNative]::SetWindowPos(
       $data.hWnd,
       [YTDeckAppBarNative]::HWND_TOPMOST,

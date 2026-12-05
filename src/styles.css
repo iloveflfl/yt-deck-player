@@ -94,7 +94,7 @@ button { color: inherit; }
   padding: 0 8px 0 10px;
   border-bottom: 1px solid rgba(255,255,255,0.05);
   background: rgba(5, 7, 12, 0.5);
-  -webkit-app-region: drag;
+  touch-action: none;
 }
 .brand {
   display: flex; align-items: center; gap: 7px;
@@ -3536,3 +3536,244 @@ body.is-dock-side #statusText {
   justify-content: flex-start;
   padding-left: 2px;
 }
+
+/* --- Column top strip, second pass (3.16.1) --------------------------------
+ * The strip used to read as a wide bar squeezed into a column: the name was
+ * dropped, the theme label was cut mid-word, and both control rows stopped
+ * short of the right edge because the whole strip kept clear of the window
+ * buttons. Now only the title row keeps clear of them.
+ *
+ *   row 1  ● YT DECK PLAYER  (theme)            STATUS  –  ×
+ *   row 2  menu | language | pin | dock | space      - one even row, edge to edge
+ *
+ * The rail (under 250px) keeps its own rules further down. */
+.theme-chip .theme-full { display: none; }
+
+body.is-dock-side:not(.is-rail) .deck-topline {
+  padding: 6px 8px 7px;
+  row-gap: 6px;
+}
+body.is-dock-side:not(.is-rail) .brand {
+  min-height: 22px;
+  padding-right: 130px;
+  gap: 7px;
+  align-items: center;
+  font-size: 9px;
+  font-weight: 900;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: color-mix(in srgb, var(--text) 78%, transparent);
+}
+body.is-dock-side:not(.is-rail) .brand .theme-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: none;
+  width: auto;
+  height: 20px;
+  padding: 0 8px 0 6px;
+  gap: 4px;
+  border-radius: 999px;
+  font-size: 9px;
+  letter-spacing: .02em;
+  text-transform: none;
+}
+body.is-dock-side:not(.is-rail) .theme-chip .theme-short { display: none; }
+body.is-dock-side:not(.is-rail) .theme-chip .theme-full { display: inline; }
+body.is-dock-side:not(.is-rail) .theme-chip .theme-label {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+body.is-dock-side:not(.is-rail) .theme-chip svg { flex: 0 0 auto; width: 11px; height: 11px; }
+
+/* window buttons: glyphs, not words in a circle */
+body.is-dock-side:not(.is-rail) #minBtn,
+body.is-dock-side:not(.is-rail) #closeBtn { top: 2px; font-size: 0; }
+body.is-dock-side:not(.is-rail) #minBtn { right: 34px; }
+body.is-dock-side:not(.is-rail) #closeBtn { right: 8px; }
+body.is-dock-side:not(.is-rail) #minBtn::before,
+body.is-dock-side:not(.is-rail) #closeBtn::before,
+body.is-dock-side:not(.is-rail) #closeBtn::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  margin: -0.75px 0 0 -4.5px;
+  width: 9px;
+  height: 1.5px;
+  border-radius: 1px;
+  background: currentColor;
+}
+body.is-dock-side:not(.is-rail) #closeBtn::before { transform: rotate(45deg); }
+body.is-dock-side:not(.is-rail) #closeBtn::after { transform: rotate(-45deg); }
+
+/* the status readout sits on the title row, beside the window buttons */
+body.is-dock-side:not(.is-rail) #statusText {
+  position: absolute;
+  top: 2px;
+  right: 66px;
+  width: auto;
+  max-width: 62px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0;
+  justify-content: flex-end;
+  font-size: 8.5px;
+  letter-spacing: .1em;
+  color: color-mix(in srgb, var(--accent) 60%, var(--muted));
+}
+
+/* one row of controls, edge to edge */
+body.is-dock-side:not(.is-rail) .top-actions {
+  grid-template-columns: repeat(15, minmax(0, 1fr));
+  gap: 4px;
+}
+body.is-dock-side:not(.is-rail) .top-actions > .tiny-btn:not(#minBtn):not(#closeBtn) {
+  height: 24px;
+  min-height: 24px;
+  border-radius: 9px;
+  font-size: 9px;
+  font-weight: 800;
+  gap: 4px;
+}
+body.is-dock-side:not(.is-rail) #accountBtn { order: 1; grid-column: span 2; font-size: 12px; }
+body.is-dock-side:not(.is-rail) #langBtn    { order: 2; grid-column: span 3; }
+body.is-dock-side:not(.is-rail) #pinBtn     { order: 3; grid-column: span 3; }
+body.is-dock-side:not(.is-rail) #dockBtn    { order: 4; grid-column: span 3; }
+body.is-dock-side:not(.is-rail) #reserveBtn { order: 5; grid-column: span 4; }
+body.is-dock-side:not(.is-rail) .top-actions .clock-pill { display: none; }
+body.is-dock-side:not(.is-rail) .top-actions > .tiny-btn svg { margin: 0; flex: 0 0 auto; }
+
+/* --- Chip: the deck folded down while it is being carried -----------------
+ * The motion itself is drawn in overlays by the main process. This face is the
+ * still picture the overlay starts from: the deck's colour with the artwork in
+ * the middle. It must match dropzones.html (#chip / #art). */
+#chipFace {
+  position: fixed; inset: 0; z-index: 99999;
+  display: none; place-items: center;
+  background: #0b0e16;
+}
+body.chip-mode #chipFace, body.chip-out #chipFace { display: grid; }
+body.chip-out #chipFace { opacity: 0; transition: opacity .3s ease; pointer-events: none; }
+body.chip-out .chip-art { visibility: hidden; }
+.chip-art {
+  position: relative;
+  width: 124px; height: 124px; flex: none;
+  background-color: #0b0e16;
+  background-position: center; background-size: cover; background-repeat: no-repeat;
+}
+.chip-art::before {
+  content: ""; position: absolute; inset: 0;
+  background: linear-gradient(180deg, rgba(255, 255, 255, .14), rgba(255, 255, 255, 0) 38%, rgba(0, 0, 0, .28));
+}
+body.chip-mode #app { visibility: hidden; }
+
+/* --- Rail: a side dock narrowed by hand to under 250px ---------------------
+ * The side-dock layout above was drawn for 360px; these rules restack it into
+ * one column instead of letting everything squeeze. */
+body.is-rail .deck-main {
+  height: auto; flex: 1 1 0; min-height: 0;
+  grid-template-rows: calc((100vw - 8px) * 0.5625) auto minmax(0, 1fr);
+  padding: 4px; gap: 4px;
+}
+body.is-rail .preview-panel { min-height: 0; }
+body.is-rail .center-panel { min-height: 0; padding: 6px 6px 7px; }
+
+/* title on its own line, then the mascot beside the clock */
+body.is-rail .track-row { flex-wrap: wrap; row-gap: 4px; align-items: center; }
+body.is-rail .center-panel .track-meta { flex: 1 1 100%; max-width: 100%; min-width: 0; }
+body.is-rail .track-title {
+  white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; font-size: 12px; line-height: 1.2;
+}
+body.is-rail .track-sub { font-size: 9px; }
+body.is-rail .time-stack { flex: 1 1 0; min-width: 0; align-items: flex-end; }
+body.is-rail .control-row { gap: 5px; row-gap: 5px; }
+body.is-rail .vol-box { flex: 1 1 100%; min-width: 0; }
+body.is-rail .vol-box input { flex: 1 1 auto; width: auto; min-width: 0; }
+body.is-rail .opacity-box { display: none; }
+
+/* zone headers: a label that may truncate, tools that may not wrap */
+body.is-rail .zone-head { gap: 4px; }
+body.is-rail .zone-head > span:first-child {
+  flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+body.is-rail .zone-tools, body.is-rail .library-actions { flex: 0 0 auto; gap: 3px; }
+body.is-rail #poolCount { display: none; }
+body.is-rail .zone-head .mini-action {
+  font-size: 0; min-width: 24px; width: 24px; height: 18px; padding: 0;
+  display: inline-grid; place-items: center;
+}
+body.is-rail .zone-head .mini-action svg { width: 12px; height: 12px; margin: 0; }
+body.is-rail .zone-head .mini-action::before, body.is-rail .zone-head .mini-action::after { content: none; }
+
+/* top strip: two even rows of controls */
+body.is-rail #statusText  { grid-column: span 5; }
+body.is-rail #accountBtn  { grid-column: span 3; }
+body.is-rail #langBtn     { grid-column: span 4; }
+body.is-rail #pinBtn      { grid-column: span 3; }
+body.is-rail #dockBtn     { grid-column: span 4; }
+body.is-rail #reserveBtn  { grid-column: span 5; }
+body.is-rail .top-actions > * { padding: 0 2px; font-size: 8px; letter-spacing: 0; }
+body.is-rail .top-actions .clock-pill { display: none; }
+
+/* --- Thin rail: under 130px ------------------------------------------------ */
+body.is-rail-thin .deck-topline { padding: 4px 4px 4px 6px; }
+body.is-rail-thin .brand { font-size: 0; gap: 0; flex: 0 0 auto; min-height: 20px; }
+body.is-rail-thin .brand .version-pill, body.is-rail-thin .brand .theme-chip { display: none; }
+body.is-rail-thin #minBtn, body.is-rail-thin #closeBtn { top: 3px; width: 20px; min-width: 20px; height: 20px; }
+body.is-rail-thin #minBtn { right: 26px; }
+body.is-rail-thin #closeBtn { right: 4px; }
+body.is-rail-thin .top-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px; }
+body.is-rail-thin #statusText { grid-column: span 2; justify-content: center; padding: 0; }
+body.is-rail-thin #accountBtn, body.is-rail-thin #pinBtn,
+body.is-rail-thin #dockBtn, body.is-rail-thin #reserveBtn { grid-column: span 1; }
+body.is-rail-thin #dockBtn { order: 3; }
+body.is-rail-thin #pinBtn { order: 4; }
+body.is-rail-thin #reserveBtn { order: 5; grid-column: span 2; }
+body.is-rail-thin #langBtn { display: none; }
+body.is-rail-thin .top-actions > * { height: 19px; min-height: 19px; font-size: 7.5px; }
+
+body.is-rail-thin .center-panel { padding: 5px 4px 6px; }
+body.is-rail-thin .track-title { font-size: 10.5px; }
+body.is-rail-thin .track-sub { display: none; }
+body.is-rail-thin .theme-mascot { display: none; }
+body.is-rail-thin .time-stack { align-items: center; }
+body.is-rail-thin .big-clock { font-size: 15px; }
+body.is-rail-thin .time-box { font-size: 8.5px; }
+body.is-rail-thin .control-row { gap: 3px; row-gap: 4px; justify-content: center; }
+body.is-rail-thin .deck-btn { min-width: 0; width: 22px; height: 22px; padding: 0; }
+body.is-rail-thin .deck-btn.primary { width: 26px; height: 26px; }
+body.is-rail-thin .mode-btn.icon-mode {
+  font-size: 0; min-width: 0; width: 30px; height: 22px; padding: 0;
+  display: inline-grid; place-items: center; gap: 0;
+}
+body.is-rail-thin .mode-btn.icon-mode svg { width: 13px; height: 13px; margin: 0; }
+body.is-rail-thin .bass-btn, body.is-rail-thin .speed-stepper { display: none; }
+body.is-rail-thin .vol-box { flex: 1 1 60%; }
+body.is-rail-thin .vol-box .inline-icon { display: none; }
+body.is-rail-thin .gear-btn { width: 20px; height: 20px; flex: 0 0 20px; }
+
+body.is-rail-thin .chip-panel { padding: 3px; gap: 4px; }
+body.is-rail-thin .zone-head { padding: 0 4px; flex-basis: 20px; }
+body.is-rail-thin .chip-row { grid-template-columns: minmax(0, 1fr); gap: 4px; padding: 4px; }
+body.is-rail-thin .chip { aspect-ratio: 16 / 10; min-height: 40px; border-radius: 10px; }
+body.is-rail-thin .chip-title { font-size: 9px; -webkit-line-clamp: 1; }
+body.is-rail-thin .chip-sub { display: none; }
+
+body.is-rail .chip-row { grid-auto-rows: auto; align-content: start; }
+body.is-rail-thin .control-row {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  justify-items: center; align-items: center; gap: 5px 2px;
+}
+body.is-rail-thin .vol-box { grid-column: 1 / -1; width: 100%; order: 2; }
+body.is-rail-thin .chip-x { top: 3px; right: 3px; width: 14px; height: 14px; font-size: 8px; }
+body.is-rail-thin .chip-row::-webkit-scrollbar { width: 3px; }
+body.is-rail-thin .zone-head { font-size: 7.5px; letter-spacing: 0; }
+.chip-art.no-art { display: grid; place-items: center; }
+.chip-art.no-art::after {
+  content: "YT"; font-weight: 900; font-size: 28px; letter-spacing: .06em;
+  color: color-mix(in srgb, var(--accent) 82%, #fff);
+}
+body.is-rail-thin #accountBtn { order: 2; }
+body.is-rail-thin #pinBtn { order: 3; }
+body.is-rail-thin #dockBtn { order: 4; grid-column: span 2; }

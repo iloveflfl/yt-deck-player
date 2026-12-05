@@ -1,0 +1,287 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; }
+  body { --a: #7bdcff; --bg: #0b0e16; --chip: 124px; font-family: "Segoe UI", system-ui, sans-serif; }
+
+  /* a breath of dimming, so the slots read against any wallpaper */
+  #scrim {
+    position: absolute; inset: 0; opacity: 0;
+    background: radial-gradient(120% 120% at 50% 50%, rgba(6, 8, 14, .10), rgba(6, 8, 14, .26));
+    transition: opacity .22s ease;
+  }
+  body.on #scrim { opacity: 1; }
+
+  /* each edge: a quiet handle that says "here", and the slot it opens into */
+  .handle {
+    position: absolute; border-radius: 99px; opacity: 0;
+    background: rgba(255, 255, 255, .78);
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, .18), 0 2px 14px rgba(0, 0, 0, .35);
+    transition: opacity .2s ease, transform .26s cubic-bezier(.2, .9, .3, 1);
+  }
+  body.on .handle { opacity: .62; }
+  body.on .handle.hot { opacity: 0; }
+  .slot {
+    position: absolute; box-sizing: border-box; border-radius: 22px; opacity: 0;
+    border: 1.5px solid color-mix(in srgb, var(--a) 88%, #fff);
+    background:
+      linear-gradient(180deg, rgba(255, 255, 255, .10), rgba(255, 255, 255, 0) 42%),
+      linear-gradient(135deg, color-mix(in srgb, var(--a) 34%, transparent), color-mix(in srgb, var(--a) 14%, transparent)),
+      rgba(10, 12, 20, .52);
+    box-shadow:
+      inset 0 0 0 1px rgba(255, 255, 255, .07),
+      0 18px 60px rgba(0, 0, 0, .34),
+      0 0 54px color-mix(in srgb, var(--a) 34%, transparent);
+    transition: opacity .16s ease, transform .3s cubic-bezier(.2, .9, .25, 1.12);
+  }
+  .slot[data-mode="bottom"] { transform-origin: 50% 100%; transform: scale(.94, .6); }
+  .slot[data-mode="top"]    { transform-origin: 50% 0;    transform: scale(.94, .6); }
+  .slot[data-mode="left"]   { transform-origin: 0 50%;    transform: scale(.6, .94); }
+  .slot[data-mode="right"]  { transform-origin: 100% 50%; transform: scale(.6, .94); }
+  body.on .slot.hot { opacity: 1; transform: none; }
+  body.landing .slot.hot { opacity: 0; transition: opacity .2s ease; }
+  body.landing .handle { opacity: 0; }
+
+  /* the deck, folded */
+  #chip {
+    position: absolute; left: 0; top: 0; width: var(--chip); height: var(--chip);
+    border-radius: 30px; overflow: hidden; display: none;
+    background: var(--bg);
+    box-shadow:
+      inset 0 0 0 1.5px rgba(255, 255, 255, .20),
+      0 2px 6px rgba(0, 0, 0, .35),
+      0 18px 44px rgba(0, 0, 0, .48);
+    scale: 1;
+    transition: scale .2s cubic-bezier(.2, .9, .3, 1.2), box-shadow .2s ease;
+    will-change: left, top, width, height;
+  }
+  #chip.show { display: block; }
+  #chip.hot {
+    scale: .9;
+    box-shadow:
+      inset 0 0 0 2px color-mix(in srgb, var(--a) 90%, #fff),
+      0 2px 6px rgba(0, 0, 0, .35),
+      0 0 0 5px color-mix(in srgb, var(--a) 26%, transparent),
+      0 14px 40px color-mix(in srgb, var(--a) 40%, rgba(0, 0, 0, .5));
+  }
+  #chip.morph {
+    transition:
+      left var(--t, .2s) var(--e, cubic-bezier(.3, .75, .2, 1)),
+      top var(--t, .2s) var(--e, cubic-bezier(.3, .75, .2, 1)),
+      width var(--t, .2s) var(--e, cubic-bezier(.3, .75, .2, 1)),
+      height var(--t, .2s) var(--e, cubic-bezier(.3, .75, .2, 1)),
+      border-radius var(--t, .2s) ease, scale .2s ease, box-shadow .2s ease, opacity .2s ease;
+  }
+  #chip.gone { opacity: 0; transition: opacity .2s ease; }
+  #art {
+    position: absolute; left: 50%; top: 50%; width: var(--chip); height: var(--chip);
+    transform: translate(-50%, -50%);
+    background-color: var(--bg); background-position: center; background-size: cover; background-repeat: no-repeat;
+    display: grid; place-items: center; transition: opacity .16s ease;
+  }
+  #art.none::after {
+    content: "YT"; font-weight: 900; font-size: 28px; letter-spacing: .06em;
+    color: color-mix(in srgb, var(--a) 82%, #fff);
+  }
+  #art::before {
+    content: ""; position: absolute; inset: 0;
+    background: linear-gradient(180deg, rgba(255, 255, 255, .14), rgba(255, 255, 255, 0) 38%, rgba(0, 0, 0, .28));
+  }
+  /* a still picture of the display, held over it while the other windows are
+     rearranged underneath, then faded away */
+  #shot { position: absolute; display: none; opacity: 0; pointer-events: none; }
+</style>
+<body>
+<div id="scrim"></div>
+<div id="chip"><div id="art"></div></div>
+<img id="shot" alt="">
+<script>
+  var chip = document.getElementById('chip');
+  var art = document.getElementById('art');
+  var SIZE = 124;
+  var morphTimer = 0;
+  // Resolves after n frames - or after a short wait, should the window not be
+  // painting (a hidden window runs no frames at all).
+  function frames(n) {
+    return new Promise(function (res) {
+      var done = false;
+      function finish() { if (!done) { done = true; res(true); } }
+      (function tick() { if (n-- <= 0) finish(); else requestAnimationFrame(tick); })();
+      setTimeout(finish, 60 * n + 20);
+    });
+  }
+  function px(v) { return Math.round(v) + 'px'; }
+  function rect(r, radius) {
+    chip.style.left = px(r.x); chip.style.top = px(r.y); chip.style.width = px(r.w); chip.style.height = px(r.h);
+    chip.style.borderRadius = radius + 'px';
+  }
+  function setup(cfg) {
+    SIZE = cfg.chip;
+    var b = document.body.style;
+    b.setProperty('--chip', SIZE + 'px');
+    if (cfg.accent) b.setProperty('--a', cfg.accent);
+    if (cfg.bg) b.setProperty('--bg', cfg.bg);
+    art.classList.toggle('none', !cfg.art);
+    art.style.backgroundImage = cfg.art ? 'url("' + cfg.art + '")' : '';
+    Array.prototype.forEach.call(document.querySelectorAll('.slot,.handle'), function (n) { n.remove(); });
+    cfg.zones.forEach(function (z) {
+      var s = document.createElement('div');
+      s.className = 'slot'; s.dataset.mode = z.mode;
+      s.style.left = px(z.x + 8); s.style.top = px(z.y + 8);
+      s.style.width = px(Math.max(8, z.w - 16)); s.style.height = px(Math.max(8, z.h - 16));
+      document.body.insertBefore(s, chip);
+      var h = document.createElement('div');
+      h.className = 'handle'; h.dataset.mode = z.mode;
+      var side = z.mode === 'left' || z.mode === 'right';
+      var len = Math.round(Math.max(72, Math.min(190, (side ? z.h : z.w) * 0.12)));
+      var thick = 5, gap = 9;
+      if (side) {
+        h.style.width = px(thick); h.style.height = px(len);
+        h.style.top = px(z.y + (z.h - len) / 2);
+        h.style.left = px(z.mode === 'left' ? z.x + gap : z.x + z.w - gap - thick);
+      } else {
+        h.style.height = px(thick); h.style.width = px(len);
+        h.style.left = px(z.x + (z.w - len) / 2);
+        h.style.top = px(z.mode === 'top' ? z.y + gap : z.y + z.h - gap - thick);
+      }
+      document.body.insertBefore(h, chip);
+    });
+    document.body.classList.remove('landing');
+    chip.className = '';
+    art.style.opacity = '1';
+    return true;
+  }
+  var keep = null;
+  function preload(url) { if (url) { keep = new Image(); keep.src = url; } }
+  function on() { document.body.classList.add('on'); }
+  function off() { document.body.classList.remove('on'); chip.classList.add('gone'); }
+  function hot(mode) {
+    Array.prototype.forEach.call(document.querySelectorAll('.slot,.handle'), function (n) { n.classList.toggle('hot', n.dataset.mode === mode); });
+    chip.classList.toggle('hot', !!mode);
+  }
+  // The chip rides the cursor. (x, y) is its centre; null puts it away.
+  function place(x, y) {
+    if (x === null) { chip.classList.remove('show'); return; }
+    chip.style.left = px(x - SIZE / 2); chip.style.top = px(y - SIZE / 2);
+    if (!chip.classList.contains('morph')) {
+      chip.style.width = px(SIZE); chip.style.height = px(SIZE); chip.style.borderRadius = '30px';
+    }
+    chip.classList.add('show');
+  }
+  // The deck's own rectangle, drawn exactly over the deck. Resolves once it
+  // has had frames to reach the screen.
+  function stage(from) {
+    clearTimeout(morphTimer);
+    chip.className = 'show';
+    art.style.opacity = '1';
+    rect(from, 0);
+    return frames(3);
+  }
+  // ...and then folds down to the chip, once the real window is out of the way.
+  function fold(x, y) {
+    chip.style.setProperty('--t', '.22s');
+    chip.style.setProperty('--e', 'cubic-bezier(.3,.75,.2,1)');
+    chip.classList.add('morph');
+    rect({ x: x - SIZE / 2, y: y - SIZE / 2, w: SIZE, h: SIZE }, 30);
+    morphTimer = setTimeout(function () { chip.classList.remove('morph'); }, 240);
+    return true;
+  }
+  // The chip opens into the rectangle the deck is about to occupy.
+  function land(to, radius, ms) {
+    ms = ms || 280;
+    clearTimeout(morphTimer);
+    document.body.classList.add('landing');
+    chip.classList.remove('hot');
+    chip.classList.add('show');
+    return frames(1).then(function () {
+      chip.style.setProperty('--t', (ms / 1000) + 's');
+      chip.style.setProperty('--e', 'cubic-bezier(.2,.85,.2,1)');
+      chip.classList.add('morph');
+      art.style.opacity = '0';
+      rect(to, radius);
+      return new Promise(function (res) { setTimeout(function () { res(true); }, ms + 10); });
+    });
+  }
+  // --- the curtain ---------------------------------------------------------
+  // freeze: show a still of the display. box = where the whole display lies in
+  // this window's coordinates (the window may cover only part of it).
+  // thaw: fade it away.
+  var shot = document.getElementById('shot');
+  var shotGen = 0, shotGuard = 0;
+  function freeze(url, box) {
+    return new Promise(function (res) {
+      var gen = ++shotGen;
+      shot.onload = function () {
+        if (gen !== shotGen) { res(false); return; }
+        // whatever happens to the caller, a still never stays up
+        clearTimeout(shotGuard);
+        shotGuard = setTimeout(function () { thaw(300); }, 5000);
+        shot.style.transition = 'none';
+        shot.style.left = box.x + 'px'; shot.style.top = box.y + 'px';
+        // at its own pixel size: on a scaled display the display's size in CSS
+        // pixels is not a whole number of device pixels, and stretching the
+        // still to it would soften every edge by a fraction of a pixel
+        shot.style.width = (shot.naturalWidth / devicePixelRatio) + 'px';
+        shot.style.height = (shot.naturalHeight / devicePixelRatio) + 'px';
+        shot.style.clipPath = 'none';
+        shot.style.opacity = '1';
+        shot.style.display = 'block';
+        frames(3).then(function () { res(true); });
+      };
+      shot.onerror = function () { res(false); };
+      shot.src = url;
+      setTimeout(function () { res(false); }, 1500);
+    });
+  }
+  function thaw(ms) {
+    shotGen++;
+    clearTimeout(shotGuard);
+    if (shot.style.display !== 'block') return Promise.resolve(false);
+    shot.style.transition = 'opacity ' + ms + 'ms cubic-bezier(.4, 0, .2, 1)';
+    shot.style.opacity = '0';
+    return new Promise(function (res) {
+      setTimeout(function () { shot.style.display = 'none'; shot.removeAttribute('src'); res(true); }, ms + 30);
+    });
+  }
+  // --- strip cover ----------------------------------------------------------
+  // A second, small window that stands on the strip the deck sits in and shows
+  // the still's picture of it, for the moment the shell knocks the deck out.
+  var coverEl = null, coverGuard = 0;
+  function cover(url, mode, t, w, h) {
+    return new Promise(function (res) {
+      var img = new Image();
+      img.onload = function () {
+        uncover(0);
+        var el = document.createElement('div');
+        el.style.cssText = 'position:absolute;left:0;top:0;right:0;bottom:0;opacity:1';
+        for (var i = 0; i < 1; i++) {
+          var d = document.createElement('div');
+          d.style.position = 'absolute';
+          d.style.backgroundRepeat = 'no-repeat';
+          d.style.backgroundSize = (img.naturalWidth / devicePixelRatio) + 'px ' + (img.naturalHeight / devicePixelRatio) + 'px';
+          d.style.backgroundImage = 'url("' + url + '")';
+          if (mode === 'left') { d.style.top = '0'; d.style.left = (i * t) + 'px'; d.style.width = t + 'px'; d.style.height = h + 'px'; }
+          else { d.style.left = '0'; d.style.top = (i * t) + 'px'; d.style.height = t + 'px'; d.style.width = w + 'px'; }
+          el.appendChild(d);
+        }
+        document.body.appendChild(el);
+        coverEl = el;
+        clearTimeout(coverGuard);
+        coverGuard = setTimeout(function () { uncover(300); }, 5000);
+        frames(3).then(function () { res(true); });
+      };
+      img.onerror = function () { res(false); };
+      img.src = url;
+      setTimeout(function () { res(false); }, 1500);
+    });
+  }
+  function uncover(ms) {
+    clearTimeout(coverGuard);
+    if (!coverEl) return;
+    var el = coverEl; coverEl = null;
+    el.style.transition = 'opacity ' + ms + 'ms cubic-bezier(.4, 0, .2, 1)';
+    el.style.opacity = '0';
+    setTimeout(function () { el.remove(); }, ms + 30);
+  }
+</script>
+</body>
